@@ -112,6 +112,29 @@ fn verify_staged_merge_file_states(
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_MERGE_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_MERGE_RECHECK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_before_merge_preflight_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_MERGE_PREFLIGHT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_before_merge_preflight_hook() {
+    let hook = BEFORE_MERGE_PREFLIGHT_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 pub(super) fn run_repo_merge(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
@@ -128,6 +151,27 @@ pub(super) fn run_repo_merge(
     clear_row_conflict_resolution_state(&repo)?;
     file.clear_row_merge_table_summaries();
     let plan = repo.plan_merge_revision(rev)?;
+    let mut previous_files = current_repo_files_for_checkout(&repo)?;
+    let original_checkout_files = if matches!(plan.outcome, MergeOutcome::FastForward { .. }) {
+        Some(plan.checkout.files.clone())
+    } else {
+        None
+    };
+    let mut plan_to_prepare = plan.clone();
+    let mut skipped_unchanged = false;
+    if matches!(plan_to_prepare.outcome, MergeOutcome::FastForward { .. }) {
+        let mut filtered = BTreeMap::new();
+        for (key, state) in &plan_to_prepare.checkout.files {
+            if previous_files.get(key) == Some(state)
+                && runtime.snapshot_hydration_cached(&state.snapshot.to_snapshot())?
+            {
+                skipped_unchanged = true;
+            } else {
+                filtered.insert(key.clone(), state.clone());
+            }
+        }
+        plan_to_prepare.checkout.files = filtered;
+    }
     // A merge may target a fetched remote-tracking revision whose SQLite storage commits are
     // not hydrated yet. Prefer local storage for base/ours and fall back to the configured remote
     // for missing target commits, keeping ordinary local-branch merges offline-capable.
@@ -135,23 +179,28 @@ pub(super) fn run_repo_merge(
     // commit is also advertised by a remote-tracking branch. Resolve locally
     // before constructing any remote; retain authenticated remote fallback for
     // incomplete snapshots.
-    let plan = match prepare_repo_merge_plan(runtime, &plan, None) {
+    let mut prepared_plan = match prepare_repo_merge_plan(runtime, &plan_to_prepare, None) {
         Ok(prepared) => prepared,
         Err(local_error) => {
-            let remote = repo_merge_remote_store(&repo, rev, &plan.target)?;
+            let remote = repo_merge_remote_store(&repo, rev, &plan_to_prepare.target)?;
             if remote.is_none() {
                 return Err(local_error);
             }
-            prepare_repo_merge_plan(runtime, &plan, remote)?
+            prepare_repo_merge_plan(runtime, &plan_to_prepare, remote)?
         }
     };
+    if skipped_unchanged && let Some(full_files) = original_checkout_files {
+        for (key, state) in full_files {
+            prepared_plan.checkout.files.entry(key).or_insert(state);
+        }
+    }
+    let plan = prepared_plan;
     ensure_checkout_plan_preserves_untracked_paths_with_status(
         file,
         &repo,
         &plan.checkout,
         &status,
     )?;
-    let mut previous_files = current_repo_files_for_checkout(&repo)?;
     let mut previous_artifacts = current_repo_artifacts_for_checkout(&repo)?;
     let mut checkout = plan.checkout.clone();
     if matches!(plan.outcome, MergeOutcome::FastForward { .. }) {
@@ -168,9 +217,44 @@ pub(super) fn run_repo_merge(
         previous_files.retain(|key, state| plan.checkout.files.get(key) != Some(state));
         previous_artifacts.retain(|key, state| plan.checkout.artifacts.get(key) != Some(state));
     }
+    #[cfg(test)]
+    run_before_merge_preflight_hook();
+
+    for key in checkout.files.keys() {
+        if let Some(previous) = previous_artifacts.get(key)
+            && repo.artifact_path_matches_state(repo.worktree().join(key), previous)? != Some(true)
+        {
+            return pragma_err!("cannot merge with staged or unstaged changes");
+        }
+    }
     let mut _sqlite_replacement_guards =
         preflight_workspace_checkout(&repo, &checkout, &previous_files)?;
+    // Re-verify worktree SQLite files under preflight's exclusive replacement lock BEFORE advancing
+    // HEAD, so any external edit committed after the initial status check is preserved and aborts.
+    let mut verified_files = Vec::new();
+    for (key, previous) in &previous_files {
+        let path = repo.worktree().join(key);
+        let Some(reader) = verified_locked_sqlite_file(runtime, &repo, key, &path, previous)?
+        else {
+            return pragma_err!("cannot merge with staged or unstaged changes");
+        };
+        verified_files.push(reader);
+    }
+    for key in checkout.files.keys() {
+        if !previous_files.contains_key(key)
+            && !previous_artifacts.contains_key(key)
+            && repo.worktree().join(key).exists()
+        {
+            return pragma_err!("cannot merge with untracked files");
+        }
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_MERGE_RECHECK_HOOK.take() {
+        hook();
+    }
     let mut outcome = repo.apply_merge_plan(&plan)?;
+    #[cfg(any(windows, all(target_arch = "wasm32", target_os = "emscripten")))]
+    drop(verified_files);
     release_sqlite_guards_for_filesystem_change(&mut _sqlite_replacement_guards);
     checkout_merge_outcome(
         runtime,
@@ -181,6 +265,7 @@ pub(super) fn run_repo_merge(
         &previous_files,
         &previous_artifacts,
         None,
+        true,
     )?;
     initialize_merge_resolution_state(&repo)?;
     let mut row_auto_merge = match try_row_auto_merge_current_file_conflict(

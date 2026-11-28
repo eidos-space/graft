@@ -745,14 +745,12 @@ impl Repository {
             if !ancestors.insert(id.clone()) {
                 continue;
             }
-            let commit = match self.read_commit(&id) {
-                Ok(commit) => commit,
+            let summary = match self.read_commit_summary(&id) {
+                Ok(summary) => summary,
                 Err(RepoErr::CommitNotFound(_)) => continue,
                 Err(err) => return Err(err),
             };
-            for parent in commit_parent_ids(&commit) {
-                stack.push(parent);
-            }
+            stack.extend(summary.parents);
         }
         Ok(ancestors)
     }
@@ -1739,5 +1737,29 @@ mod payload_prefetch_tests {
                 assert!(!repo.large_file_content_path(id).exists());
             }
         }
+    }
+
+    #[test]
+    fn commit_ancestors_inclusive_collects_linear_and_merge_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::init(root.path()).unwrap();
+
+        let c1 = repo.commit("c1").unwrap();
+        repo.switch_new_branch("side", None).unwrap();
+        let c_side = repo.commit("side").unwrap();
+
+        repo.switch_branch("main").unwrap();
+        let c2 = repo.commit("c2").unwrap();
+
+        let merge = repo.merge_revision("side").unwrap();
+        assert!(matches!(merge, MergeOutcome::Merged { .. }));
+        let merge_head = repo.commit("merge side").unwrap().id;
+
+        let ancestors = repo.commit_ancestors_inclusive(&merge_head).unwrap();
+        assert!(ancestors.contains(&c1.id));
+        assert!(ancestors.contains(&c2.id));
+        assert!(ancestors.contains(&c_side.id));
+        assert!(ancestors.contains(&merge_head));
+        assert_eq!(ancestors.len(), 4);
     }
 }

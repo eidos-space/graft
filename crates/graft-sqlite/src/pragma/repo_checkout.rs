@@ -651,6 +651,25 @@ pub(super) fn checkout_repo_plan(
         previous_files,
         previous_artifacts,
         remote,
+        false,
+    )
+}
+
+pub(super) fn checkout_clean_repo_plan(
+    runtime: &Runtime,
+    file: &mut RepositorySessionContext,
+    repo: &Repository,
+    plan: &CheckoutPlan,
+    previous_files: &BTreeMap<String, CommitFileState>,
+    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    remote: Option<Arc<Remote>>,
+) -> Result<(), ErrCtx> {
+    WorkspaceCheckout::new(runtime, file, repo)?.apply(
+        plan,
+        previous_files,
+        previous_artifacts,
+        remote,
+        true,
     )
 }
 
@@ -677,15 +696,24 @@ impl<'a> WorkspaceCheckout<'a> {
         previous_files: &BTreeMap<String, CommitFileState>,
         previous_artifacts: &BTreeMap<String, CommitArtifactState>,
         remote: Option<Arc<Remote>>,
+        clean_previous_worktree: bool,
     ) -> Result<(), ErrCtx> {
         let bindings = prepare_workspace_bindings(self.runtime, plan, remote)?;
         let previous_bindings = self.previous_bindings(plan, previous_files)?;
         let backups = WorkspacePhysicalBackups::stage(self.repo, plan, previous_files)?;
 
-        if let Err(err) = self.materialize_sqlite_projections(plan) {
-            backups.restore();
-            return Err(err);
-        }
+        let materialized = match self.materialize_sqlite_projections(
+            plan,
+            previous_files,
+            &backups,
+            clean_previous_worktree,
+        ) {
+            Ok(materialized) => materialized,
+            Err(err) => {
+                backups.restore();
+                return Err(err);
+            }
+        };
         if let Err(err) = self.repo.materialize_artifact_checkout(
             &plan.artifacts,
             previous_artifacts,
@@ -706,19 +734,59 @@ impl<'a> WorkspaceCheckout<'a> {
             // removed by this checkout appear as an untracked worktree file.
             self.repo.clear_dirty_key(&key)?;
         }
+        for (key, state, file_info) in materialized {
+            if let Some(hashes) = file_info.page_hashes {
+                store_sqlite_page_hash_cache(self.repo, &key, &state, &hashes);
+            }
+            if let Some(fingerprint) = file_info.fingerprint {
+                record_verified_worktree_diff_probe(
+                    self.repo,
+                    &key,
+                    &self.repo.worktree().join(&key),
+                    &state,
+                    fingerprint,
+                );
+            }
+        }
 
         backups.discard();
         Ok(())
     }
 
-    fn materialize_sqlite_projections(&self, plan: &CheckoutPlan) -> Result<(), ErrCtx> {
+    fn materialize_sqlite_projections(
+        &self,
+        plan: &CheckoutPlan,
+        previous_files: &BTreeMap<String, CommitFileState>,
+        backups: &WorkspacePhysicalBackups,
+        clean_previous_worktree: bool,
+    ) -> Result<Vec<(String, CommitFileState, MaterializedSqliteFile)>, ErrCtx> {
         if !self.repo.config()?.worktree.materialize_sqlite {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut materialized = Vec::with_capacity(plan.files.len());
         for (key, state) in &plan.files {
-            write_repo_file_state_to_path(self.runtime, state, &self.repo.worktree().join(key))?;
+            let destination = self.repo.worktree().join(key);
+            if clean_previous_worktree
+                && let (Some(previous), Some(backup)) =
+                    (previous_files.get(key), backups.backup_for(&destination))
+                && let Some(file_info) = try_patch_repo_file_state_from_backup(
+                    self.runtime,
+                    self.repo,
+                    key,
+                    previous,
+                    state,
+                    backup,
+                    &destination,
+                )?
+            {
+                materialized.push((key.clone(), state.clone(), file_info));
+                continue;
+            }
+            let file_info =
+                write_repo_file_state_to_path_for_checkout(self.runtime, state, &destination)?;
+            materialized.push((key.clone(), state.clone(), file_info));
         }
-        Ok(())
+        Ok(materialized)
     }
 
     fn previous_bindings(
@@ -895,6 +963,13 @@ impl WorkspacePhysicalBackups {
             backups.entries.push((path, Some(backup)));
         }
         Ok(backups)
+    }
+
+    fn backup_for(&self, path: &Path) -> Option<&Path> {
+        self.entries
+            .iter()
+            .find(|(entry_path, _)| entry_path == path)
+            .and_then(|(_, backup)| backup.as_deref())
     }
 
     fn root(&mut self, repo: &Repository) -> Result<PathBuf, ErrCtx> {
@@ -1958,17 +2033,178 @@ pub(super) fn write_empty_sqlite_file_to_path(path: &Path) -> Result<(), ErrCtx>
     write_sqlite_file_to_path(path, |_| Ok(()))
 }
 
+const SQLITE_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
 pub(super) fn write_volume_reader_to_path<R: VolumeRead>(
     reader: &R,
     path: &Path,
 ) -> Result<(), ErrCtx> {
     write_sqlite_file_to_path(path, |output| {
+        let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
         for page_idx in reader.page_count().iter() {
             let page = reader.read_page(page_idx)?;
-            output.write_all(page.as_ref())?;
+            writer.write_all(page.as_ref())?;
         }
+        writer.flush()?;
         Ok(())
     })
+}
+
+struct MaterializedSqliteFile {
+    fingerprint: Option<WorktreeFileFingerprint>,
+    page_hashes: Option<Vec<[u8; 32]>>,
+}
+
+fn try_patch_repo_file_state_from_backup(
+    runtime: &Runtime,
+    repo: &Repository,
+    key: &str,
+    previous: &CommitFileState,
+    target: &CommitFileState,
+    backup: &Path,
+    destination: &Path,
+) -> Result<Option<MaterializedSqliteFile>, ErrCtx> {
+    let prev_snapshot = previous.snapshot.to_snapshot();
+    let target_snapshot = target.snapshot.to_snapshot();
+    if prev_snapshot.is_empty() || target_snapshot.is_empty() {
+        return Ok(None);
+    }
+    let expected_prev_bytes = u64::from(prev_snapshot.page_count.to_u32()) * PAGESIZE.as_u64();
+    if std::fs::metadata(backup)?.len() != expected_prev_bytes {
+        return Ok(None);
+    }
+    let Some(dirty_pages) = runtime.snapshot_delta_pages(&prev_snapshot, &target_snapshot)? else {
+        return Ok(None);
+    };
+    if u64::from(dirty_pages.cardinality().to_u32()) * 2
+        >= u64::from(target_snapshot.page_count.to_u32())
+    {
+        return Ok(None);
+    }
+    // Cryptographically verify the staged backup against the indexed previous commit before using it
+    // as a patch base, so equal-length external edits occurring before backup capture can never leak
+    // unpatched pages into the checked-out database.
+    let Some(mut chunk_hashes) = verify_and_load_indexed_state(repo, key, backup, previous)? else {
+        return Ok(None);
+    };
+
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for attempt in 0..100 {
+        let tmp = parent.join(format!(
+            ".graft-checkout-patch-{}-{started_ms}-{attempt}",
+            std::process::id()
+        ));
+        if tmp.exists() {
+            continue;
+        }
+        let patch_result = (|| -> Result<MaterializedSqliteFile, ErrCtx> {
+            #[cfg(target_os = "macos")]
+            let cloned = match clone_file(backup, &tmp) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    false
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let cloned = false;
+            if !cloned {
+                std::fs::copy(backup, &tmp)?;
+            }
+
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp)?;
+            let target_pages = target_snapshot.page_count.to_u32() as usize;
+            let prev_pages = prev_snapshot.page_count.to_u32() as usize;
+            let target_bytes = u64::from(target_snapshot.page_count.to_u32()) * PAGESIZE.as_u64();
+            if target_pages < prev_pages {
+                file.set_len(target_bytes)?;
+            }
+
+            let mut dirty_chunks = BTreeSet::new();
+            let reader = runtime.snapshot_reader(target_snapshot.clone());
+            // Always overwrite page 1 so volatile SQLite header fields match `target` byte-for-byte.
+            let mut pages_to_write = BTreeSet::new();
+            pages_to_write.insert(PageIdx::FIRST);
+            for page_idx in dirty_pages.iter() {
+                pages_to_write.insert(page_idx);
+            }
+            for page_idx in pages_to_write {
+                graft::repo::cancellation_checkpoint()?;
+                let page_number = page_idx.to_u32();
+                let offset = u64::from(page_number - 1) * PAGESIZE.as_u64();
+                let page = reader.read_page(page_idx)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(page.as_ref())?;
+                dirty_chunks.insert((page_number - 1) as usize / SQLITE_PAGE_HASH_CHUNK_PAGES);
+            }
+            if target_pages > prev_pages {
+                file.set_len(target_bytes)?;
+                let first_new_chunk = prev_pages.saturating_sub(1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
+                let last_new_chunk = (target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
+                for chunk_index in first_new_chunk..=last_new_chunk {
+                    dirty_chunks.insert(chunk_index);
+                }
+            } else if target_pages < prev_pages {
+                dirty_chunks.insert((target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES);
+            }
+            file.flush()?;
+
+            let page_hashes = if target_bytes >= SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES {
+                let target_chunk_count = target_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES);
+                chunk_hashes.resize(target_chunk_count, [0_u8; 32]);
+                let mut chunk_buf =
+                    Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize());
+                for chunk_index in dirty_chunks {
+                    if chunk_index >= target_chunk_count {
+                        continue;
+                    }
+                    let first_page_zero = chunk_index * SQLITE_PAGE_HASH_CHUNK_PAGES;
+                    let pages_in_chunk =
+                        (target_pages - first_page_zero).min(SQLITE_PAGE_HASH_CHUNK_PAGES);
+                    let chunk_len = pages_in_chunk * PAGESIZE.as_usize();
+                    chunk_buf.resize(chunk_len, 0);
+                    file.seek(SeekFrom::Start(first_page_zero as u64 * PAGESIZE.as_u64()))?;
+                    file.read_exact(&mut chunk_buf)?;
+                    chunk_hashes[chunk_index] =
+                        hash_sqlite_page_chunk((first_page_zero + 1) as u32, &chunk_buf);
+                }
+                Some(chunk_hashes)
+            } else {
+                None
+            };
+
+            drop(file);
+            remove_sqlite_sidecars(destination)?;
+            let fingerprint = replace_sqlite_file_and_capture_clean_fingerprint(
+                &tmp,
+                destination,
+                None,
+                replace_prepared_sqlite_file,
+            )?;
+            Ok(MaterializedSqliteFile { fingerprint, page_hashes })
+        })();
+        match patch_result {
+            Ok(materialized) => return Ok(Some(materialized)),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 pub(super) fn write_sqlite_file_to_path(
@@ -2120,6 +2356,132 @@ pub(super) fn write_repo_file_state_to_path(
     write_volume_reader_to_path(&reader, path)
 }
 
+fn write_repo_file_state_to_path_for_checkout(
+    runtime: &Runtime,
+    state: &CommitFileState,
+    path: &Path,
+) -> Result<MaterializedSqliteFile, ErrCtx> {
+    let snapshot = state.snapshot.to_snapshot();
+    if snapshot.is_empty() {
+        write_empty_sqlite_file_to_path(path)?;
+        return Ok(MaterializedSqliteFile { fingerprint: None, page_hashes: None });
+    }
+
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.file_type().is_file()
+    {
+        return Err(ErrCtx::InvalidCommand(
+            format!(
+                "path `{}` is not a regular SQLite database file",
+                path.display()
+            )
+            .into(),
+        ));
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let reader = runtime.snapshot_reader(snapshot.clone());
+    let total_pages = reader.page_count().to_u32() as usize;
+    let total_bytes = u64::from(reader.page_count().to_u32()) * PAGESIZE.as_u64();
+    let compute_hashes = total_bytes >= SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES;
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+
+    for attempt in 0..100 {
+        let tmp = parent.join(format!(
+            ".graft-checkout-{}-{started_ms}-{attempt}",
+            std::process::id()
+        ));
+        if tmp.exists() {
+            continue;
+        }
+
+        let write_result = (|| -> Result<Option<Vec<[u8; 32]>>, ErrCtx> {
+            let output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
+            let mut hashes = compute_hashes
+                .then(|| Vec::with_capacity(total_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES)));
+            let mut chunk_buf = if compute_hashes {
+                Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize())
+            } else {
+                Vec::new()
+            };
+            let mut chunk_first_page = 1_u32;
+            for page_idx in reader.page_count().iter() {
+                let page = reader.read_page(page_idx)?;
+                writer.write_all(page.as_ref())?;
+                if compute_hashes {
+                    if chunk_buf.is_empty() {
+                        chunk_first_page = page_idx.to_u32();
+                    }
+                    chunk_buf.extend_from_slice(page.as_ref());
+                    if chunk_buf.len() == SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize() {
+                        hashes
+                            .as_mut()
+                            .expect("chunk hashes allocated")
+                            .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
+                        chunk_buf.clear();
+                    }
+                }
+            }
+            if compute_hashes && !chunk_buf.is_empty() {
+                hashes
+                    .as_mut()
+                    .expect("chunk hashes allocated")
+                    .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
+                chunk_buf.clear();
+            }
+            writer.flush()?;
+            Ok(hashes)
+        })();
+
+        match write_result {
+            Ok(page_hashes) => {
+                let replace_result = (|| -> Result<Option<WorktreeFileFingerprint>, ErrCtx> {
+                    let guard = prepare_sqlite_path_for_replacement(path)?;
+                    replace_sqlite_file_and_capture_clean_fingerprint(
+                        &tmp,
+                        path,
+                        Some(guard),
+                        replace_prepared_sqlite_file,
+                    )
+                })();
+                match replace_result {
+                    Ok(fingerprint) => {
+                        return Ok(MaterializedSqliteFile { fingerprint, page_hashes });
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    }
+
+    Err(ErrCtx::InvalidCommand(
+        format!(
+            "could not create temporary checkout file for `{}`",
+            path.display()
+        )
+        .into(),
+    ))
+}
+
 pub(crate) fn write_repo_file_state_to_new_path(
     runtime: &Runtime,
     state: &CommitFileState,
@@ -2139,12 +2501,15 @@ pub(crate) fn write_repo_file_state_to_new_path(
         let snapshot = state.snapshot.to_snapshot();
         if !snapshot.is_empty() {
             let reader = runtime.snapshot_reader(snapshot);
+            let mut writer =
+                std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, &mut output);
             for page_idx in reader.page_count().iter() {
                 graft::repo::cancellation_checkpoint()?;
                 let page = reader.read_page(page_idx)?;
                 hasher.update(page.as_ref());
-                output.write_all(page.as_ref())?;
+                writer.write_all(page.as_ref())?;
             }
+            writer.flush()?;
         }
         output.flush()?;
         output.sync_all()?;
@@ -2171,10 +2536,12 @@ fn write_repo_file_state_to_prepared_path(
     }
     let reader = runtime.snapshot_reader(snapshot);
     write_sqlite_file_to_prepared_path(path, |output| {
+        let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
         for page_idx in reader.page_count().iter() {
             let page = reader.read_page(page_idx)?;
-            output.write_all(page.as_ref())?;
+            writer.write_all(page.as_ref())?;
         }
+        writer.flush()?;
         Ok(())
     })
 }
@@ -2189,19 +2556,32 @@ pub(super) fn checkout_merge_outcome(
     previous_files: &BTreeMap<String, CommitFileState>,
     previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
     remote: Option<Arc<Remote>>,
+    clean_previous_worktree: bool,
 ) -> Result<(), ErrCtx> {
     match outcome {
         MergeOutcome::FastForward { .. } => {
             if let Some(plan) = fast_forward_plan {
-                checkout_repo_plan(
-                    runtime,
-                    file,
-                    repo,
-                    plan,
-                    previous_files,
-                    previous_artifacts,
-                    remote,
-                )?;
+                if clean_previous_worktree {
+                    checkout_clean_repo_plan(
+                        runtime,
+                        file,
+                        repo,
+                        plan,
+                        previous_files,
+                        previous_artifacts,
+                        remote,
+                    )?;
+                } else {
+                    checkout_repo_plan(
+                        runtime,
+                        file,
+                        repo,
+                        plan,
+                        previous_files,
+                        previous_artifacts,
+                        remote,
+                    )?;
+                }
             } else {
                 checkout_repo_head(runtime, file, repo, remote)?;
             }
@@ -2272,6 +2652,7 @@ fn checkout_merged_repo_paths(
         &previous_files,
         &previous_artifacts,
         remote,
+        false,
     )
 }
 

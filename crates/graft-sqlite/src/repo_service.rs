@@ -730,6 +730,7 @@ impl RepositoryCommandService {
         let runtime = self.file.runtime().clone();
         let prepared = repo.prepare_fetch(remote, branch)?;
         let plan = repo.plan_revision_checkout(prepared.head())?;
+        let current_files = repo.index_files().unwrap_or_default();
         let store = prepared.remote();
         let snapshots = plan
             .files
@@ -739,7 +740,12 @@ impl RepositoryCommandService {
         let downloads = runtime.prepare_snapshot_download(&snapshots, store.clone())?;
         prepared.plan_download(&downloads.requests())?;
         runtime.execute_snapshot_download(downloads, store.clone())?;
-        for state in plan.files.values() {
+        for (key, state) in &plan.files {
+            if current_files.get(key) == Some(state)
+                && runtime.snapshot_hydration_cached(&state.snapshot.to_snapshot())?
+            {
+                continue;
+            }
             crate::pragma::repo_snapshot::hydrate_repo_file_state(
                 &runtime,
                 state,

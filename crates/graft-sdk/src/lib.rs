@@ -7133,6 +7133,63 @@ mod tests {
     }
 
     #[test]
+    fn fast_forward_replaces_tracked_artifact_with_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sample.db");
+        let session = RepositorySession::new(directory.path());
+        session.open().unwrap();
+        session.init().unwrap();
+        fs::write(&path, "original text").unwrap();
+        session.add_all().unwrap();
+        session.commit("tracked artifact").unwrap();
+        session.close().unwrap();
+        Repository::open(directory.path())
+            .unwrap()
+            .switch_new_branch("target", None)
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE records(value TEXT); INSERT INTO records VALUES ('target row');",
+            )
+            .unwrap();
+        session.open().unwrap();
+        session.add_all().unwrap();
+        session.commit("replace with SQLite").unwrap();
+        let target = session.repository_metadata().unwrap().current_head;
+        session.close().unwrap();
+        Repository::open(directory.path())
+            .unwrap()
+            .switch_branch("main")
+            .unwrap();
+        fs::write(&path, "original text").unwrap();
+        session.open().unwrap();
+        assert_eq!(session.status().unwrap()["dirty"], false);
+        let head = session.repository_metadata().unwrap().current_head;
+        let plan = session
+            .plan_merge(&PlanMergeOptions {
+                revision: "target".into(),
+                expected_head: head.clone(),
+            })
+            .unwrap();
+        session
+            .apply_merge(&ApplyMergeOptions {
+                revision: "target".into(),
+                expected_head: head,
+                plan_token: plan.plan_token,
+            })
+            .unwrap();
+        let value: String = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT value FROM records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "target row");
+        assert_eq!(session.repository_metadata().unwrap().current_head, target);
+        assert_eq!(session.status().unwrap()["dirty"], false);
+    }
+
+    #[test]
     fn fast_forward_artifact_edit_preserves_unchanged_sqlite_files() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("unchanged.eidos");

@@ -28,7 +28,7 @@ use crate::{
     remote::Remote,
     rt::{
         action::{
-            Action, FetchLog, FetchSegment, FetchSnapshot, HydrateSnapshot,
+            Action, FetchLog, FetchSegment, FetchSnapshot, FetchSnapshots, HydrateSnapshot,
             PreparedSnapshotDownload, PreparedSnapshotPush, RemoteCommit,
         },
         task::{autosync::AutosyncTask, supervise},
@@ -528,6 +528,94 @@ impl Runtime {
             }))
     }
 
+    /// Computes the set of pages that could differ between `previous` and `target`
+    /// when `target` is a descendant snapshot of `previous`.
+    ///
+    /// Returns `Ok(None)` when `target` is not an append-only descendant of `previous`
+    /// or when any intermediate commit metadata is missing locally.
+    pub fn snapshot_delta_pages(
+        &self,
+        previous: &Snapshot,
+        target: &Snapshot,
+    ) -> Result<Option<PageSet>> {
+        if previous.page_count == target.page_count && previous.iter().eq(target.iter()) {
+            return Ok(Some(PageSet::EMPTY));
+        }
+        let prev_ranges: Vec<_> = previous.iter().collect();
+        let target_ranges: Vec<_> = target.iter().collect();
+        if prev_ranges.is_empty() || target_ranges.len() < prev_ranges.len() {
+            return Ok(None);
+        }
+        let prefix_len = target_ranges.len() - prev_ranges.len();
+        if target_ranges[prefix_len + 1..] != prev_ranges[1..] {
+            return Ok(None);
+        }
+        let junction = target_ranges[prefix_len];
+        let prev_head = prev_ranges[0];
+        if junction.log != prev_head.log
+            || junction.lsns.start() != prev_head.lsns.start()
+            || junction.lsns.end() < prev_head.lsns.end()
+        {
+            return Ok(None);
+        }
+
+        let mut delta_snapshot = Snapshot::empty();
+        delta_snapshot.page_count = target.page_count;
+        for range in &target_ranges[..prefix_len] {
+            delta_snapshot.append(range.log.clone(), range.lsns.clone());
+        }
+        if junction.lsns.end() > prev_head.lsns.end() {
+            let Some(next_lsn) = prev_head.lsns.end().checked_next() else {
+                return Ok(None);
+            };
+            delta_snapshot.append(junction.log.clone(), next_lsn..=*junction.lsns.end());
+        }
+
+        let mut expected_commits = 0usize;
+        for range in delta_snapshot.iter() {
+            let start = range.lsns.start().to_u64();
+            let end = range.lsns.end().to_u64();
+            expected_commits = expected_commits.saturating_add((end - start + 1) as usize);
+        }
+
+        let mut dirty_pages = PageSet::EMPTY;
+        let mut min_page_count = previous.page_count;
+        let mut visited = 0usize;
+        {
+            let reader = self.storage().read();
+            for commit in reader.commits(&delta_snapshot) {
+                let commit = commit?;
+                visited += 1;
+                if commit.page_count < min_page_count {
+                    min_page_count = commit.page_count;
+                }
+                if let Some(segment) = commit.segment_idx {
+                    dirty_pages |= segment.pageset;
+                }
+            }
+        }
+        if visited != expected_commits {
+            return Ok(None);
+        }
+
+        let stable_floor = min_page_count.min(previous.page_count);
+        if target.page_count > stable_floor
+            && let Some(end_idx) = target.page_count.last_pageidx()
+        {
+            let start_num = stable_floor.to_u32().saturating_add(1);
+            if let Some(start_idx) = PageIdx::try_new(start_num) {
+                dirty_pages |= PageSet::from_range(start_idx..=end_idx);
+            }
+        }
+        if target.page_count > PageCount::ZERO {
+            dirty_pages.insert(PageIdx::FIRST);
+            dirty_pages.truncate(target.page_count);
+        } else {
+            dirty_pages = PageSet::EMPTY;
+        }
+        Ok(Some(dirty_pages))
+    }
+
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
         self.run_action(HydrateSnapshot { snapshot })
     }
@@ -572,13 +660,21 @@ impl Runtime {
         snapshots: &[Snapshot],
         remote: Arc<Remote>,
     ) -> Result<PreparedSnapshotDownload> {
-        let mut frames = std::collections::BTreeMap::new();
         let mut pending = Vec::new();
         for snapshot in snapshots {
-            if self.snapshot_hydration_cached(snapshot)? {
-                continue;
+            if !self.snapshot_hydration_cached(snapshot)? {
+                pending.push(snapshot.clone());
             }
-            self.snapshot_fetch_from(snapshot, remote.clone())?;
+        }
+        if !pending.is_empty() {
+            self.run_action_with_remote(
+                FetchSnapshots { snapshots: pending.clone() },
+                remote.clone(),
+            )?;
+        }
+        let mut frames = std::collections::BTreeMap::new();
+        for snapshot in &pending {
+            self.ensure_snapshot_commits(snapshot)?;
             for frame in self.storage().read().find_missing_frames(snapshot)? {
                 let key = (frame.sid.clone(), frame.bytes.start, frame.bytes.end);
                 if let Some(previous) = frames.insert(key, frame.clone())
@@ -589,7 +685,6 @@ impl Runtime {
                     );
                 }
             }
-            pending.push(snapshot.clone());
         }
         Ok(PreparedSnapshotDownload {
             snapshots: pending,
@@ -1931,5 +2026,103 @@ mod tests {
                 diff.added_or_modified_pages.cardinality()
             );
         }
+    }
+
+    #[test]
+    fn snapshot_delta_pages_tracks_single_multi_extend_shrink_and_fork() {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .start_paused(true)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(tokio_rt.handle().clone(), remote, storage, None);
+
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        let vid = volume.vid;
+
+        // Commit 1: write pages 1..=10
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        for i in 1..=10 {
+            writer
+                .write_page(PageIdx::must_new(i), Page::test_filled(i as u8))
+                .unwrap();
+        }
+        let s1 = writer.commit().unwrap().snapshot().clone();
+
+        // Same snapshot -> empty delta
+        let same = runtime.snapshot_delta_pages(&s1, &s1).unwrap().unwrap();
+        assert!(same.is_empty());
+
+        // Commit 2: single page edit on page 5
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        writer
+            .write_page(PageIdx::must_new(5), Page::test_filled(55))
+            .unwrap();
+        let s2 = writer.commit().unwrap().snapshot().clone();
+        let d12 = runtime.snapshot_delta_pages(&s1, &s2).unwrap().unwrap();
+        assert!(d12.contains(PageIdx::FIRST));
+        assert!(d12.contains(PageIdx::must_new(5)));
+        assert!(!d12.contains(PageIdx::must_new(6)));
+
+        // Commit 3: multi-commit edit (page 8) + extend to page 14
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        writer
+            .write_page(PageIdx::must_new(8), Page::test_filled(88))
+            .unwrap();
+        writer
+            .write_page(PageIdx::must_new(14), Page::test_filled(14))
+            .unwrap();
+        let s3 = writer.commit().unwrap().snapshot().clone();
+        let d13 = runtime.snapshot_delta_pages(&s1, &s3).unwrap().unwrap();
+        assert!(d13.contains(PageIdx::must_new(5)));
+        assert!(d13.contains(PageIdx::must_new(8)));
+        for p in 11..=14 {
+            assert!(d13.contains(PageIdx::must_new(p)));
+        }
+        assert!(!d13.contains(PageIdx::must_new(9)));
+
+        // Commit 4: shrink to 4 pages
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        writer.soft_truncate(super::PageCount::new(4)).unwrap();
+        let s4 = writer.commit().unwrap().snapshot().clone();
+        let d34 = runtime.snapshot_delta_pages(&s3, &s4).unwrap().unwrap();
+        assert_eq!(d34.iter().map(|p| p.to_u32()).collect::<Vec<_>>(), vec![1]);
+
+        // Commit 5: shrink then extend back to 12 pages without explicit writes in 6..=12
+        let mut writer = runtime.volume_writer(vid).unwrap();
+        writer
+            .write_page(PageIdx::must_new(12), Page::test_filled(99))
+            .unwrap();
+        let s5 = writer.commit().unwrap().snapshot().clone();
+        let d35 = runtime.snapshot_delta_pages(&s3, &s5).unwrap().unwrap();
+        for p in 5..=12 {
+            assert!(d35.contains(PageIdx::must_new(p)));
+        }
+
+        // Forked log: non-descendant returns None
+        let forked = runtime.volume_from_snapshot(&s1).unwrap();
+        let mut writer = runtime.volume_writer(forked.vid).unwrap();
+        writer
+            .write_page(PageIdx::must_new(2), Page::test_filled(22))
+            .unwrap();
+        let sf = writer.commit().unwrap().snapshot().clone();
+        assert!(runtime.snapshot_delta_pages(&s3, &sf).unwrap().is_none());
+
+        // Missing intermediate commit metadata returns None
+        let mut synthetic_target = Snapshot::new(
+            LogId::random(),
+            LSN::FIRST..=LSN::FIRST,
+            super::PageCount::new(10),
+        );
+        synthetic_target.append(s1.head().unwrap().0.clone(), LSN::FIRST..=LSN::FIRST);
+        assert!(
+            runtime
+                .snapshot_delta_pages(&s1, &synthetic_target)
+                .unwrap()
+                .is_none()
+        );
     }
 }

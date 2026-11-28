@@ -152,6 +152,7 @@ pub(super) fn run_repo_pull(
         &previous_files,
         &previous_artifacts,
         Some(checkout_remote.clone()),
+        false,
     )?;
     initialize_merge_resolution_state(&repo)?;
     if let Ok(Some(row_auto_merge)) = try_row_auto_merge_current_file_conflict(

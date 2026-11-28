@@ -25,7 +25,7 @@ const PAGE_HASH_CHUNK_BYTES: usize = PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize()
 const PAGE_HASH_CACHE_HEADER_BYTES: usize = PAGE_HASH_CACHE_MAGIC.len() + 12;
 const PAGE_HASH_CACHE_CHECKSUM_BYTES: usize = 32;
 const PAGE_SCAN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const MIN_PAGE_HASH_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_PAGE_HASH_CACHE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PAGE_HASH_CACHE_ENTRIES: usize = 4;
 const MAX_WORKTREE_DIFF_PROBES: usize = 16;
 const WORKTREE_DIFF_PROBE_VERSION: u32 = 5;
@@ -39,17 +39,17 @@ const SQLITE_LIBRARY_VERSION_OFFSET: usize = 96;
 const SQLITE_VOLATILE_HEADER_FIELD_BYTES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct WorktreeFileFingerprint {
-    len: u64,
-    modified_nanos: Option<u128>,
+pub(super) struct WorktreeFileFingerprint {
+    pub(super) len: u64,
+    pub(super) modified_nanos: Option<u128>,
     #[cfg(unix)]
-    device: u64,
+    pub(super) device: u64,
     #[cfg(unix)]
-    inode: u64,
+    pub(super) inode: u64,
     #[cfg(unix)]
-    ctime_seconds: i64,
+    pub(super) ctime_seconds: i64,
     #[cfg(unix)]
-    ctime_nanos: i64,
+    pub(super) ctime_nanos: i64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -119,6 +119,28 @@ static WORKTREE_DIFF_PROBES: OnceLock<
     Mutex<VecDeque<(WorktreeDiffProbeIdentity, WorktreeDiffProbe)>>,
 > = OnceLock::new();
 
+pub(super) const SQLITE_PAGE_HASH_CHUNK_PAGES: usize = PAGE_HASH_CHUNK_PAGES;
+pub(super) const SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES: u64 = MIN_PAGE_HASH_CACHE_FILE_BYTES;
+
+pub(super) fn hash_sqlite_page_chunk(first_page: u32, bytes: &[u8]) -> [u8; PAGE_HASH_BYTES] {
+    *sqlite_page_chunk_hash(first_page, bytes).as_bytes()
+}
+
+pub(super) fn worktree_file_fingerprint(metadata: &std::fs::Metadata) -> WorktreeFileFingerprint {
+    WorktreeFileFingerprint {
+        len: metadata.len(),
+        modified_nanos: metadata.modified().ok().and_then(system_time_nanos),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+        #[cfg(unix)]
+        ctime_seconds: metadata.ctime(),
+        #[cfg(unix)]
+        ctime_nanos: metadata.ctime_nsec(),
+    }
+}
+
 fn worktree_diff_probe_identity(
     path: &Path,
     cache: &SqlitePageHashCache,
@@ -128,18 +150,7 @@ fn worktree_diff_probe_identity(
     Ok(WorktreeDiffProbeIdentity {
         path: path.to_path_buf(),
         expected_index: cache.path_for_state(expected)?,
-        fingerprint: WorktreeFileFingerprint {
-            len: metadata.len(),
-            modified_nanos: metadata.modified().ok().and_then(system_time_nanos),
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-            #[cfg(unix)]
-            ctime_seconds: metadata.ctime(),
-            #[cfg(unix)]
-            ctime_nanos: metadata.ctime_nsec(),
-        },
+        fingerprint: worktree_file_fingerprint(&metadata),
     })
 }
 
@@ -167,6 +178,109 @@ fn store_worktree_diff_probe(identity: WorktreeDiffProbeIdentity, probe: Worktre
     probes.push_back((identity, probe));
     while probes.len() > MAX_WORKTREE_DIFF_PROBES {
         probes.pop_front();
+    }
+}
+
+pub(super) fn record_verified_worktree_diff_probe(
+    repo: &Repository,
+    key: &str,
+    path: &Path,
+    state: &CommitFileState,
+    fingerprint: WorktreeFileFingerprint,
+) {
+    let cache = SqlitePageHashCache::new(repo, key);
+    let Ok(expected_index) = cache.path_for_state(state) else {
+        return;
+    };
+    let identity = WorktreeDiffProbeIdentity {
+        path: path.to_path_buf(),
+        expected_index,
+        fingerprint,
+    };
+    let probe = WorktreeDiffProbe {
+        matches: true,
+        table_candidates: Some(BTreeSet::new()),
+    };
+    if let Err(error) = cache.store_probe(state, &identity.fingerprint, &probe) {
+        tracing::debug!(
+            ?error,
+            "failed to persist post-checkout SQLite worktree probe"
+        );
+    }
+    store_worktree_diff_probe(identity, probe);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_non_empty_rollback_sqlite_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() || metadata.len() < PAGESIZE.as_u64() {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; 100];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    &header[..16] == b"SQLite format 3\0" && header[18] == 1 && header[19] == 1
+}
+
+/// Replaces `destination` with a newly materialized `SQLite` file and returns a
+/// fingerprint captured while an exclusive `SQLite` transaction protects that
+/// exact inode from concurrent external writers.
+pub(super) fn replace_sqlite_file_and_capture_clean_fingerprint(
+    temporary: &Path,
+    destination: &Path,
+    replacement_guard: Option<SqliteReplacementGuard>,
+    replace: impl FnOnce(&Path, &Path, Option<SqliteReplacementGuard>) -> Result<(), ErrCtx>,
+) -> Result<Option<WorktreeFileFingerprint>, ErrCtx> {
+    #[cfg(target_os = "windows")]
+    {
+        replace(temporary, destination, replacement_guard)?;
+        Ok(None)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !is_non_empty_rollback_sqlite_file(temporary) {
+            replace(temporary, destination, replacement_guard)?;
+            return Ok(None);
+        }
+
+        let pre_rename = worktree_file_fingerprint(&std::fs::metadata(temporary)?);
+        let lock_connection = Connection::open_with_flags(
+            temporary,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .and_then(
+            |connection| match connection.execute_batch("BEGIN EXCLUSIVE") {
+                Ok(()) => Some(connection),
+                Err(_) => None,
+            },
+        );
+
+        replace(temporary, destination, replacement_guard)?;
+
+        let post_rename = lock_connection.as_ref().and_then(|_| {
+            std::fs::metadata(destination)
+                .ok()
+                .map(|metadata| worktree_file_fingerprint(&metadata))
+        });
+
+        if let Some(connection) = lock_connection {
+            let _ = connection.execute_batch("ROLLBACK");
+        }
+
+        Ok(post_rename.filter(|post| {
+            post.len == pre_rename.len
+                && post.modified_nanos == pre_rename.modified_nanos
+                && post.device == pre_rename.device
+                && post.inode == pre_rename.inode
+        }))
     }
 }
 
@@ -719,6 +833,12 @@ impl PhysicalSqliteReader {
         snapshot_dir: Option<TempDir>,
     ) -> Result<Self, ErrCtx> {
         let metadata = std::fs::symlink_metadata(snapshot_path)?;
+        if !metadata.file_type().is_file() {
+            return pragma_err!(format!(
+                "path `{}` is not a regular SQLite database file",
+                snapshot_path.display()
+            ));
+        }
         let mut input = File::open(snapshot_path)?;
         let mut header = [0_u8; 100];
         input.read_exact(&mut header)?;
@@ -1425,7 +1545,7 @@ fn clone_rollback_journal_snapshot(
 }
 
 #[cfg(target_os = "macos")]
-fn clone_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(super) fn clone_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     unsafe extern "C" {
         fn clonefile(source: *const c_char, destination: *const c_char, flags: c_int) -> c_int;
     }
@@ -1506,6 +1626,40 @@ pub(super) fn physical_sqlite_file_matches_cached_state(
     })
 }
 
+/// Verifies the on-disk `SQLite` database while an exclusive replacement lock is already held by
+/// `preflight_workspace_checkout`, avoiding a second locking connection on the same handle.
+/// On success the caller must keep the read descriptor through replacement. On POSIX, closing
+/// *any* descriptor for this inode releases this process's SQLite record locks.
+pub(super) fn verified_locked_sqlite_file(
+    runtime: &Runtime,
+    repo: &Repository,
+    key: &str,
+    path: &Path,
+    expected: &CommitFileState,
+) -> Result<Option<File>, ErrCtx> {
+    // open_snapshot validates the header on its own descriptor. open_stable also performs a
+    // separate header probe which would release the exclusive lock as soon as that probe closed.
+    let physical = match PhysicalSqliteReader::open_snapshot(path, path, None) {
+        Ok(physical) => physical,
+        Err(ErrCtx::Repo(graft::repo::RepoErr::Cancelled)) => {
+            return Err(ErrCtx::Repo(graft::repo::RepoErr::Cancelled));
+        }
+        Err(error) => {
+            tracing::debug!(
+                ?error,
+                path = %path.display(),
+                "treating unreadable locked worktree database as modified"
+            );
+            return Ok(None);
+        }
+    };
+    let matches = match physical.matches_indexed_state(repo, key, expected)? {
+        Some(matches) => matches,
+        None => physical.matches_state(runtime, expected)?,
+    };
+    Ok(matches.then(|| physical.input.into_inner()))
+}
+
 /// Verifies an internally copied, stable worktree candidate against an immutable Graft state.
 ///
 /// The content-addressed page index turns the common path into one sequential candidate read.
@@ -1519,6 +1673,63 @@ pub(super) fn stable_physical_sqlite_matches_indexed_state(
 ) -> Result<Option<bool>, ErrCtx> {
     let physical = PhysicalSqliteReader::open_stable(path)?;
     physical.matches_indexed_state(repo, key, expected)
+}
+
+/// Verifies an internally copied, stable worktree candidate against an immutable Graft state and
+/// returns its verified chunk hashes when an exact persisted page index matches every chunk.
+/// Missing, invalid, or mismatched index data returns `None`, so the caller falls back to full
+/// authoritative snapshot materialization without trusting unverified worktree bytes.
+pub(super) fn verify_and_load_indexed_state(
+    repo: &Repository,
+    key: &str,
+    path: &Path,
+    expected: &CommitFileState,
+) -> Result<Option<Vec<[u8; PAGE_HASH_BYTES]>>, ErrCtx> {
+    let cache = SqlitePageHashCache::new(repo, key);
+    let Some(expected_hashes) = cache.load(expected)? else {
+        return Ok(None);
+    };
+    let physical = match PhysicalSqliteReader::open_stable(path) {
+        Ok(physical) => physical,
+        Err(ErrCtx::Repo(graft::repo::RepoErr::Cancelled)) => {
+            return Err(ErrCtx::Repo(graft::repo::RepoErr::Cancelled));
+        }
+        Err(error) => {
+            tracing::debug!(?error, "discarding unreadable backup candidate");
+            return Ok(None);
+        }
+    };
+    if physical.page_count() != expected.snapshot.page_count {
+        return Ok(None);
+    }
+    let mut visited_chunks = 0_usize;
+    let mut matches = true;
+    physical.visit_page_chunks(|first_page, chunk_bytes| {
+        let chunk_index = (first_page - 1) as usize / PAGE_HASH_CHUNK_PAGES;
+        matches &= expected_hashes
+            .get(chunk_index)
+            .is_some_and(|expected_hash| {
+                expected_hash == sqlite_page_chunk_hash(first_page, chunk_bytes).as_bytes()
+            });
+        visited_chunks += 1;
+        Ok(())
+    })?;
+    if matches && visited_chunks == expected_hashes.len() {
+        Ok(Some(expected_hashes))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn store_sqlite_page_hash_cache(
+    repo: &Repository,
+    key: &str,
+    state: &CommitFileState,
+    hashes: &[[u8; PAGE_HASH_BYTES]],
+) {
+    if let Err(error) = SqlitePageHashCache::new(repo, key).store(state, hashes) {
+        tracing::debug!(?error, "failed to persist checkout SQLite page index");
+    }
 }
 
 /// Returns whether the disposable exact page index needed to verify a speculative worktree seed
@@ -2993,5 +3204,782 @@ mod tests {
         contender
             .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
             .unwrap();
+    }
+
+    #[test]
+    fn incremental_fast_forward_checkout_matches_full_materialization_and_records_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let desktop_dir = temp.path().join("desktop");
+        let phone_dir = temp.path().join("phone");
+        let remote_dir = temp.path().join("remote");
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        std::fs::create_dir_all(&phone_dir).unwrap();
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let remote_url = format!("file://{}", remote_dir.to_string_lossy());
+
+        let db_name = "data.eidos";
+        let desktop_db = desktop_dir.join(db_name);
+        let connection = create_database(&desktop_db, "delete");
+        drop(connection);
+
+        let desktop = Repository::init(&desktop_dir).unwrap();
+        desktop
+            .remote_add(
+                "origin",
+                RemoteConfig::Fs {
+                    root: remote_dir.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        let desktop_runtime = test_runtime();
+        let phone_runtime = test_runtime();
+
+        let mut desktop_file = RepositorySessionContext::new(
+            desktop_runtime.clone(),
+            desktop_dir
+                .join("__control.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            None,
+            Some(desktop.clone()),
+            Arc::new(crate::session::RepoRuntimeRegistry::new(
+                desktop_runtime.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "initial".into()).unwrap();
+        super::repo_sync::run_repo_push(
+            &desktop_runtime,
+            &desktop,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let phone = Repository::init(&phone_dir).unwrap();
+        phone
+            .remote_add(
+                "origin",
+                RemoteConfig::Fs {
+                    root: remote_dir.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        let phone_db = phone.worktree().join(db_name);
+        let mut phone_file = RepositorySessionContext::new(
+            phone_runtime.clone(),
+            phone_dir
+                .join("__control.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            None,
+            Some(phone.clone()),
+            Arc::new(crate::session::RepoRuntimeRegistry::new(
+                phone_runtime.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        super::repo_sync::run_repo_pull(
+            &phone_runtime,
+            &mut phone_file,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+        )
+        .unwrap();
+        let _ = remote_url;
+
+        // Round 1: single-row edit on desktop
+        let conn = Connection::open(&desktop_db).unwrap();
+        conn.execute(
+            "UPDATE records SET payload = ?1 WHERE id = 25",
+            [vec![0x7B_u8; 3_000]],
+        )
+        .unwrap();
+        drop(conn);
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "edit row 25".into()).unwrap();
+
+        // Round 2: grow database on desktop
+        let conn = Connection::open(&desktop_db).unwrap();
+        for extra in 5000..5200 {
+            conn.execute(
+                "INSERT INTO records(id, payload) VALUES (?1, ?2)",
+                rusqlite::params![extra, vec![0x3C_u8; 3_000]],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "grow rows".into()).unwrap();
+        super::repo_sync::run_repo_push(
+            &desktop_runtime,
+            &desktop,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        // Phone fetches then fast-forward merges using clean incremental checkout
+        phone.fetch("origin", "main").unwrap();
+        let outcome =
+            super::repo_merge::run_repo_merge(&phone_runtime, &mut phone_file, "origin/main")
+                .unwrap();
+        assert!(matches!(outcome.outcome, MergeOutcome::FastForward { .. }));
+
+        // Verify byte-for-byte equivalence against full volume rewrite
+        let expected_path = temp.path().join("full.sqlite");
+        let target_state = phone.head_file(&phone_db).unwrap().unwrap();
+        super::repo_checkout::write_repo_file_state_to_path(
+            &phone_runtime,
+            &target_state,
+            &expected_path,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&phone_db).unwrap(),
+            std::fs::read(&expected_path).unwrap()
+        );
+
+        // Verify WorktreeDiffProbe was recorded synchronously on checkout where supported
+        let probe_cache = SqlitePageHashCache::new(&phone, db_name);
+        let identity =
+            worktree_diff_probe_identity(&phone_db, &probe_cache, &target_state).unwrap();
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(load_worktree_diff_probe(&identity).is_some_and(|probe| probe.matches));
+            assert!(
+                probe_cache
+                    .load_probe(&target_state, &identity.fingerprint)
+                    .unwrap()
+                    .is_some_and(|probe| probe.matches)
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(load_worktree_diff_probe(&identity).is_none());
+            assert!(
+                probe_cache
+                    .load_probe(&target_state, &identity.fingerprint)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            physical_sqlite_file_matches_cached_state(
+                &phone_runtime,
+                &phone,
+                db_name,
+                &phone_db,
+                &target_state,
+            )
+            .unwrap()
+        );
+
+        // Round 3: shrink database via delete + VACUUM
+        let conn = Connection::open(&desktop_db).unwrap();
+        conn.execute("DELETE FROM records WHERE id >= 100", [])
+            .unwrap();
+        conn.execute_batch("VACUUM").unwrap();
+        drop(conn);
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "shrink vacuum".into()).unwrap();
+        super::repo_sync::run_repo_push(
+            &desktop_runtime,
+            &desktop,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        phone.fetch("origin", "main").unwrap();
+        let shrink_outcome =
+            super::repo_merge::run_repo_merge(&phone_runtime, &mut phone_file, "origin/main")
+                .unwrap();
+        assert!(matches!(
+            shrink_outcome.outcome,
+            MergeOutcome::FastForward { .. }
+        ));
+        let shrink_expected = temp.path().join("full-shrink.sqlite");
+        let shrink_state = phone.head_file(&phone_db).unwrap().unwrap();
+        super::repo_checkout::write_repo_file_state_to_path(
+            &phone_runtime,
+            &shrink_state,
+            &shrink_expected,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&phone_db).unwrap(),
+            std::fs::read(&shrink_expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn incremental_checkout_verifies_backup_and_rejects_equal_length_external_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let desktop_dir = temp.path().join("desktop");
+        let phone_dir = temp.path().join("phone");
+        let remote_dir = temp.path().join("remote");
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        std::fs::create_dir_all(&phone_dir).unwrap();
+        std::fs::create_dir_all(&remote_dir).unwrap();
+
+        let db_name = "large.eidos";
+        let desktop_db = desktop_dir.join(db_name);
+        let conn = Connection::open(&desktop_db).unwrap();
+        conn.pragma_update(None, "page_size", 4096).unwrap();
+        conn.pragma_update(None, "journal_mode", "delete").unwrap();
+        conn.execute(
+            "CREATE TABLE records(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)",
+            [],
+        )
+        .unwrap();
+        // Exceed MIN_PAGE_HASH_CACHE_FILE_BYTES (2 MiB) so checkout writes the exact page index.
+        for row in 0..900 {
+            conn.execute(
+                "INSERT INTO records(id, payload) VALUES (?1, ?2)",
+                rusqlite::params![row, vec![0x41_u8; 3_000]],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        assert!(std::fs::metadata(&desktop_db).unwrap().len() >= MIN_PAGE_HASH_CACHE_FILE_BYTES);
+
+        let desktop = Repository::init(&desktop_dir).unwrap();
+        desktop
+            .remote_add(
+                "origin",
+                RemoteConfig::Fs {
+                    root: remote_dir.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        let desktop_runtime = test_runtime();
+        let phone_runtime = test_runtime();
+        let mut desktop_file = RepositorySessionContext::new(
+            desktop_runtime.clone(),
+            desktop_dir
+                .join("__control.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            None,
+            Some(desktop.clone()),
+            Arc::new(crate::session::RepoRuntimeRegistry::new(
+                desktop_runtime.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "initial large".into()).unwrap();
+        super::repo_sync::run_repo_push(
+            &desktop_runtime,
+            &desktop,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let phone = Repository::init(&phone_dir).unwrap();
+        phone
+            .remote_add(
+                "origin",
+                RemoteConfig::Fs {
+                    root: remote_dir.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        let phone_db = phone.worktree().join(db_name);
+        let mut phone_file = RepositorySessionContext::new(
+            phone_runtime.clone(),
+            phone_dir
+                .join("__control.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            None,
+            Some(phone.clone()),
+            Arc::new(crate::session::RepoRuntimeRegistry::new(
+                phone_runtime.clone(),
+            )),
+            None,
+        )
+        .unwrap();
+        super::repo_sync::run_repo_pull(
+            &phone_runtime,
+            &mut phone_file,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let v1_state = phone.head_file(&phone_db).unwrap().unwrap();
+        let phone_key = phone.file_key(&phone_db).unwrap();
+        assert!(sqlite_page_index_available(&phone, &phone_key, &v1_state).unwrap());
+
+        // Single-row update on desktop -> v2.
+        let conn = Connection::open(&desktop_db).unwrap();
+        conn.execute(
+            "UPDATE records SET payload = ?1 WHERE id = 10",
+            [vec![0x5A_u8; 3_000]],
+        )
+        .unwrap();
+        drop(conn);
+        run_repo_add(
+            &desktop_runtime,
+            &mut desktop_file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&desktop_runtime, &mut desktop_file, "edit row 10".into()).unwrap();
+        super::repo_sync::run_repo_push(
+            &desktop_runtime,
+            &desktop,
+            Some("origin".into()),
+            Some("main".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        phone.fetch("origin", "main").unwrap();
+        let outcome =
+            super::repo_merge::run_repo_merge(&phone_runtime, &mut phone_file, "origin/main")
+                .unwrap();
+        assert!(matches!(outcome.outcome, MergeOutcome::FastForward { .. }));
+        let v2_state = phone.head_file(&phone_db).unwrap().unwrap();
+        assert!(sqlite_page_index_available(&phone, &phone_key, &v2_state).unwrap());
+
+        let expected_v2 = temp.path().join("expected-v2.sqlite");
+        super::repo_checkout::write_repo_file_state_to_path(
+            &phone_runtime,
+            &v2_state,
+            &expected_v2,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&phone_db).unwrap(),
+            std::fs::read(&expected_v2).unwrap()
+        );
+
+        // Simulate an equal-length external edit slipping into the backup of v1 before patching
+        // into v2: verify_and_load_indexed_state must detect it and refuse incremental patching.
+        let backup = temp.path().join("tampered-v1.sqlite");
+        super::repo_checkout::write_repo_file_state_to_path(&phone_runtime, &v1_state, &backup)
+            .unwrap();
+        let mut tampered_bytes = std::fs::read(&backup).unwrap();
+        let flip_offset = tampered_bytes.len() - 128;
+        tampered_bytes[flip_offset] ^= 0xFF;
+        std::fs::write(&backup, &tampered_bytes).unwrap();
+        assert!(
+            verify_and_load_indexed_state(&phone, &phone_key, &backup, &v1_state)
+                .unwrap()
+                .is_none()
+        );
+
+        // Even after patching was rejected due to equal-length edit, clean status on phone_db is
+        // accurate and modifying phone_db externally afterwards is immediately detected (P1 #2).
+        assert!(
+            physical_sqlite_file_matches_cached_state(
+                &phone_runtime,
+                &phone,
+                &phone_key,
+                &phone_db,
+                &v2_state,
+            )
+            .unwrap()
+        );
+        let conn = Connection::open(&phone_db).unwrap();
+        conn.execute(
+            "UPDATE records SET payload = ?1 WHERE id = 200",
+            [vec![0x6B_u8; 3_000]],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            !physical_sqlite_file_matches_cached_state(
+                &phone_runtime,
+                &phone,
+                &phone_key,
+                &phone_db,
+                &v2_state,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn checkout_probe_does_not_mask_post_replacement_external_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let db = repo_dir.join("data.eidos");
+        let conn = create_database(&db, "delete");
+        drop(conn);
+
+        let repo = Repository::init(&repo_dir).unwrap();
+        let runtime = test_runtime();
+        let mut file = RepositorySessionContext::new(
+            runtime.clone(),
+            repo_dir
+                .join("__control.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+            None,
+            Some(repo.clone()),
+            Arc::new(crate::session::RepoRuntimeRegistry::new(runtime.clone())),
+            None,
+        )
+        .unwrap();
+        run_repo_add(
+            &runtime,
+            &mut file,
+            &RepoAddSpec {
+                all: true,
+                path: None,
+                force: false,
+                expected_head: None,
+                kind: None,
+                with_status: false,
+            },
+        )
+        .unwrap();
+        run_repo_commit(&runtime, &mut file, "v1".into()).unwrap();
+
+        let work_db = repo.worktree().join("data.eidos");
+        let key = repo.file_key(&work_db).unwrap();
+        let v1_state = repo.head_file(&work_db).unwrap().unwrap();
+
+        // Record a verified fingerprint for v1 before any external modification occurs.
+        let clean_fingerprint = worktree_file_fingerprint(&std::fs::metadata(&work_db).unwrap());
+
+        // Now perform an external write on disk before calling record_verified_worktree_diff_probe
+        // (simulating an external writer modifying the file during late checkout steps).
+        let conn = Connection::open(&work_db).unwrap();
+        conn.execute(
+            "UPDATE records SET payload = ?1 WHERE id = 1",
+            [vec![0x99_u8; 3_000]],
+        )
+        .unwrap();
+        drop(conn);
+
+        record_verified_worktree_diff_probe(&repo, &key, &work_db, &v1_state, clean_fingerprint);
+        assert!(
+            !physical_sqlite_file_matches_cached_state(&runtime, &repo, &key, &work_db, &v1_state,)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn merge_aborts_and_preserves_external_sqlite_edit_after_clean_status_check() {
+        const WRITER_PATH: &str = "GRAFT_TEST_POST_RECHECK_WRITER_PATH";
+        if let Some(path) = std::env::var_os(WRITER_PATH) {
+            let writer = Connection::open(path).unwrap();
+            writer.busy_timeout(Duration::ZERO).unwrap();
+            let err = writer
+                .execute(
+                    "UPDATE records SET payload = ?1 WHERE id = 15",
+                    [vec![0x77_u8; 3_000]],
+                )
+                .unwrap_err();
+            assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+            return;
+        }
+        for use_large_indexed_db in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let desktop_dir = temp.path().join("desktop");
+            let phone_dir = temp.path().join("phone");
+            let remote_dir = temp.path().join("remote");
+            std::fs::create_dir_all(&desktop_dir).unwrap();
+            std::fs::create_dir_all(&phone_dir).unwrap();
+            std::fs::create_dir_all(&remote_dir).unwrap();
+
+            let db_name = "data.eidos";
+            let desktop_db = desktop_dir.join(db_name);
+            let conn = Connection::open(&desktop_db).unwrap();
+            conn.pragma_update(None, "page_size", 4096).unwrap();
+            conn.pragma_update(None, "journal_mode", "delete").unwrap();
+            conn.execute(
+                "CREATE TABLE records(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)",
+                [],
+            )
+            .unwrap();
+            let row_count = if use_large_indexed_db { 900 } else { 20 };
+            for row in 0..row_count {
+                conn.execute(
+                    "INSERT INTO records(id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![row, vec![0x41_u8; 3_000]],
+                )
+                .unwrap();
+            }
+            drop(conn);
+
+            let desktop = Repository::init(&desktop_dir).unwrap();
+            desktop
+                .remote_add(
+                    "origin",
+                    RemoteConfig::Fs {
+                        root: remote_dir.to_string_lossy().into_owned(),
+                    },
+                )
+                .unwrap();
+            let desktop_runtime = test_runtime();
+            let phone_runtime = test_runtime();
+            let mut desktop_file = RepositorySessionContext::new(
+                desktop_runtime.clone(),
+                desktop_dir
+                    .join("__control.sqlite")
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+                Some(desktop.clone()),
+                Arc::new(crate::session::RepoRuntimeRegistry::new(
+                    desktop_runtime.clone(),
+                )),
+                None,
+            )
+            .unwrap();
+            run_repo_add(
+                &desktop_runtime,
+                &mut desktop_file,
+                &RepoAddSpec {
+                    all: true,
+                    path: None,
+                    force: false,
+                    expected_head: None,
+                    kind: None,
+                    with_status: false,
+                },
+            )
+            .unwrap();
+            run_repo_commit(&desktop_runtime, &mut desktop_file, "v1".into()).unwrap();
+            super::repo_sync::run_repo_push(
+                &desktop_runtime,
+                &desktop,
+                Some("origin".into()),
+                Some("main".into()),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+
+            let phone = Repository::init(&phone_dir).unwrap();
+            phone
+                .remote_add(
+                    "origin",
+                    RemoteConfig::Fs {
+                        root: remote_dir.to_string_lossy().into_owned(),
+                    },
+                )
+                .unwrap();
+            let phone_db = phone.worktree().join(db_name);
+            let mut phone_file = RepositorySessionContext::new(
+                phone_runtime.clone(),
+                phone_dir
+                    .join("__control.sqlite")
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+                Some(phone.clone()),
+                Arc::new(crate::session::RepoRuntimeRegistry::new(
+                    phone_runtime.clone(),
+                )),
+                None,
+            )
+            .unwrap();
+            super::repo_sync::run_repo_pull(
+                &phone_runtime,
+                &mut phone_file,
+                Some("origin".into()),
+                Some("main".into()),
+                None,
+                false,
+            )
+            .unwrap();
+
+            // Advance desktop to v2 and fetch onto phone.
+            let conn = Connection::open(&desktop_db).unwrap();
+            conn.execute(
+                "UPDATE records SET payload = ?1 WHERE id = 2",
+                [vec![0x52_u8; 3_000]],
+            )
+            .unwrap();
+            drop(conn);
+            run_repo_add(
+                &desktop_runtime,
+                &mut desktop_file,
+                &RepoAddSpec {
+                    all: true,
+                    path: None,
+                    force: false,
+                    expected_head: None,
+                    kind: None,
+                    with_status: false,
+                },
+            )
+            .unwrap();
+            run_repo_commit(&desktop_runtime, &mut desktop_file, "v2".into()).unwrap();
+            super::repo_sync::run_repo_push(
+                &desktop_runtime,
+                &desktop,
+                Some("origin".into()),
+                Some("main".into()),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+            phone.fetch("origin", "main").unwrap();
+
+            let phone_v1_head = repo_head_and_branch(&phone).unwrap().0;
+            let phone_v1_index = phone.index_files().unwrap();
+            let race_db = phone_db.clone();
+            super::repo_merge::set_before_merge_preflight_hook(move || {
+                // Inject an equal-length external SQLite edit after repo_status_for_file returns
+                // clean and before preflight_workspace_checkout acquires its exclusive lock.
+                let conn = Connection::open(&race_db).unwrap();
+                conn.execute(
+                    "UPDATE records SET payload = ?1 WHERE id = 15",
+                    [vec![0x77_u8; 3_000]],
+                )
+                .unwrap();
+            });
+
+            let err =
+                super::repo_merge::run_repo_merge(&phone_runtime, &mut phone_file, "origin/main")
+                    .unwrap_err();
+            assert!(err.to_string().contains("staged or unstaged changes"));
+            assert_eq!(repo_head_and_branch(&phone).unwrap().0, phone_v1_head);
+            assert_eq!(phone.index_files().unwrap(), phone_v1_index);
+
+            let verify_conn = Connection::open(&phone_db).unwrap();
+            let preserved: Vec<u8> = verify_conn
+                .query_row("SELECT payload FROM records WHERE id = 15", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(preserved, vec![0x77_u8; 3_000]);
+            verify_conn
+                .execute(
+                    "UPDATE records SET payload = ?1 WHERE id = 15",
+                    [vec![0x41_u8; 3_000]],
+                )
+                .unwrap();
+            drop(verify_conn);
+
+            // A separate process exercises the OS lock independently of SQLite's process-local
+            // lock bookkeeping. Run the same writer after verification, just before HEAD moves.
+            let race_db = phone_db.clone();
+            let test_name = std::thread::current().name().unwrap().to_owned();
+            super::repo_merge::AFTER_MERGE_RECHECK_HOOK.set(Some(Box::new(move || {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test_name])
+                    .env(WRITER_PATH, race_db)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}"
+                );
+            })));
+            super::repo_merge::run_repo_merge(&phone_runtime, &mut phone_file, "origin/main")
+                .unwrap();
+            let conn = Connection::open(&phone_db).unwrap();
+            for (id, expected) in [(2, 0x52_u8), (15, 0x41)] {
+                let payload: Vec<u8> = conn
+                    .query_row("SELECT payload FROM records WHERE id = ?1", [id], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(payload, vec![expected; 3_000]);
+            }
+        }
     }
 }

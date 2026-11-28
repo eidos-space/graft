@@ -845,7 +845,7 @@ impl Repository {
             RevisionOp::FirstParent(ancestors) => {
                 let mut id = id.to_string();
                 for _ in 0..ancestors {
-                    let parents = commit_parent_ids(&self.read_commit(&id)?);
+                    let parents = self.read_commit_summary(&id)?.parents;
                     id = parents
                         .into_iter()
                         .next()
@@ -857,7 +857,7 @@ impl Repository {
                 if parent == 0 {
                     return Ok(id.to_string());
                 }
-                let parents = commit_parent_ids(&self.read_commit(id)?);
+                let parents = self.read_commit_summary(id)?.parents;
                 parents
                     .get(parent - 1)
                     .cloned()

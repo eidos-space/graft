@@ -3,6 +3,14 @@
 This changelog covers the independently versioned `@eidos.space/graft` package. Core Graft CLI and
 SQLite extension releases are documented in the repository-level `CHANGELOG.md`.
 
+## Graft SDK 0.3.41 — 2026-11-28
+
+### Changed
+
+- Fast-forward merges leave unchanged SQLite files in place. Eligible sparse updates reuse a verified local database to reduce checkout work.
+- Fetches can prepare multiple SQLite snapshots in a single remote read bundle.
+- Merge rechecks preserve concurrent SQLite edits, and a clean tracked ordinary file can be replaced by a SQLite database at the same path.
+
 ## Graft SDK 0.3.40 — 2026-11-12
 
 ### Changed
