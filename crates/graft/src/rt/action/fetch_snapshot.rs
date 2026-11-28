@@ -27,20 +27,48 @@ pub struct FetchSnapshot {
 
 impl Action for FetchSnapshot {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
+        FetchSnapshots { snapshots: vec![self.snapshot] }
+            .run(storage, remote)
+            .await
+    }
+}
+
+/// Repairs every missing commit across multiple snapshots in one batched request window.
+#[derive(Debug)]
+pub struct FetchSnapshots {
+    pub snapshots: Vec<Snapshot>,
+}
+
+impl Action for FetchSnapshots {
+    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
         let fetch_trace = crate::trace::PushTraceSpan::new("sqlite_snapshot_commit_fetch");
         let missing = {
             let reader = storage.read();
+            let mut seen = HashSet::new();
             let mut missing = Vec::new();
-            for range in self.snapshot.iter() {
-                for lsn in range.lsns.iter() {
-                    if reader.get_commit(&range.log, lsn)?.is_none() {
-                        missing.push((range.log.clone(), lsn));
+            for snapshot in &self.snapshots {
+                for range in snapshot.iter() {
+                    for lsn in range.lsns.iter() {
+                        let key = (range.log.clone(), lsn);
+                        if seen.insert(key.clone())
+                            && reader.get_commit(&range.log, lsn)?.is_none()
+                        {
+                            missing.push(key);
+                        }
                     }
                 }
             }
             missing
         };
         let requested_commits = missing.len() as u64;
+        if missing.is_empty() {
+            fetch_trace.finish(&[
+                ("requested_commits", 0),
+                ("requested_checkpoints", 0),
+                ("fetched_commits", 0),
+            ]);
+            return Ok(());
+        }
 
         let mut commits = fetch_commits(remote.clone(), missing.clone()).await?;
         let requested = missing.into_iter().collect::<HashSet<_>>();
@@ -60,7 +88,9 @@ impl Action for FetchSnapshot {
             checkpoints.into_iter().collect::<Vec<_>>()
         };
         let requested_checkpoints = checkpoint_requests.len() as u64;
-        commits.extend(fetch_commits(remote, checkpoint_requests).await?);
+        if !checkpoint_requests.is_empty() {
+            commits.extend(fetch_commits(remote, checkpoint_requests).await?);
+        }
         let fetched_commits = commits.len() as u64;
 
         let mut batch = storage.batch();
@@ -350,6 +380,90 @@ mod tests {
         for (log, lsn) in expected {
             assert!(reader.get_commit(&log, lsn).unwrap().is_some());
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn prepares_many_snapshots_in_one_http_read_bundle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut snapshots = Vec::new();
+        let mut responses = HashMap::new();
+        for _ in 0..15 {
+            let log = LogId::random();
+            let mut snapshot = Snapshot::empty();
+            snapshot.append(log.clone(), LSN::FIRST..=LSN::FIRST);
+            snapshots.push(snapshot);
+            let commit = Commit::new(log.clone(), LSN::FIRST, PageCount::ZERO);
+            responses.insert(
+                format!(
+                    "logs/{}/commits/{}",
+                    log.serialize(),
+                    CBE64::from(LSN::FIRST)
+                ),
+                commit.encode_to_bytes(),
+            );
+        }
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut headers = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !headers.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            assert!(headers.starts_with("POST /repo/read-bundle HTTP/1.1"));
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::parse::<usize>)
+                })
+                .unwrap()
+                .unwrap();
+            let mut manifest = vec![0; content_length];
+            stream.read_exact(&mut manifest).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            assert_eq!(manifest["paths"].as_array().unwrap().len(), 15);
+
+            let mut body = Vec::new();
+            let mut objects = responses.into_iter().collect::<Vec<_>>();
+            objects.sort_by(|left, right| left.0.cmp(&right.0));
+            for (path, bytes) in objects {
+                body.extend_from_slice(&(path.len() as u32).to_be_bytes());
+                body.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                body.extend_from_slice(path.as_bytes());
+                body.extend_from_slice(&bytes);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nGraft-Protocol: 1\r\nConnection: close\r\nX-Graft-Bundle-Objects: 15\r\nX-Graft-Bundle-Total-Bytes: {}\r\nContent-Length: {}\r\n\r\n",
+                body.len(),
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = Arc::new(
+            RemoteConfig::Http {
+                url: format!("http://{address}/repo"),
+                token_env: None,
+            }
+            .build()
+            .unwrap(),
+        );
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        tokio
+            .block_on(FetchSnapshots { snapshots }.run(storage, remote))
+            .unwrap();
         server.join().unwrap();
     }
 }

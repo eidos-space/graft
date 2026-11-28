@@ -691,10 +691,10 @@ pub(super) fn repo_reachable_commits_known_locally(
         if !reachable.insert(next.clone()) {
             continue;
         }
-        let Ok(commit) = repo.read_commit(&next) else {
+        let Ok(summary) = repo.read_commit_summary(&next) else {
             continue;
         };
-        stack.extend(repo_commit_parent_ids(&commit));
+        stack.extend(summary.parents);
     }
     reachable
 }
