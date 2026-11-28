@@ -2092,7 +2092,7 @@ mod tests {
         assert_eq!(d34.iter().map(|p| p.to_u32()).collect::<Vec<_>>(), vec![1]);
 
         // Commit 5: shrink then extend back to 12 pages without explicit writes in 6..=12
-        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        let mut writer = runtime.volume_writer(vid).unwrap();
         writer
             .write_page(PageIdx::must_new(12), Page::test_filled(99))
             .unwrap();
