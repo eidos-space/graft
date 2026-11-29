@@ -259,6 +259,9 @@ pub(super) fn run_repo_push(
         let observed_head = remote_head.head();
         #[cfg(target_arch = "wasm32")]
         let observed_head = remote_head.head.as_deref();
+        #[cfg(not(target_arch = "wasm32"))]
+        let remote_store = Arc::new(remote_head.remote_store().clone());
+        #[cfg(target_arch = "wasm32")]
         let remote_store = Arc::new(repo.remote_store(&remote)?);
         let snapshots = prepare_repo_branch_snapshot_push(
             runtime,
