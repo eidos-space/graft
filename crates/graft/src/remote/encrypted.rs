@@ -620,6 +620,17 @@ impl EncryptedRemote {
                 ("complete", u64::from(declare)),
             ]);
         }
+        self.publish_planned_objects(&objects, &hints, declare)
+            .await
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn publish_planned_objects(
+        &self,
+        objects: &[PreparedEncryptedObject],
+        hints: &[RoutingHint],
+        declare: bool,
+    ) -> Result<()> {
         let mut prepared = Vec::new();
         let mut remaining = 0u64;
         for object in objects {
@@ -636,7 +647,7 @@ impl EncryptedRemote {
                         ))?;
                 Some(
                     self.client
-                        .prepare_object_multipart(&object, provider.clone())
+                        .prepare_object_multipart(object, provider.clone())
                         .await?,
                 )
             } else {
@@ -670,10 +681,10 @@ impl EncryptedRemote {
                     }
                 }
             } else {
-                self.publish_prepared_now(&object).await?;
+                self.publish_prepared_now(object).await?;
             }
         }
-        for hint in &hints {
+        for hint in hints {
             self.client.publish_hint(hint).await?;
         }
         Ok(())
@@ -972,6 +983,15 @@ impl EncryptedRemote {
         &self,
         bundle: &crate::e2ee::PreparedReceiveBundle,
     ) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        if super::encrypted_plan::current().is_some_and(|plan| {
+            let plan = plan.lock().unwrap();
+            plan.sealed && !plan.disabled
+        }) {
+            return self
+                .publish_planned_objects(&bundle.objects, &bundle.hints, true)
+                .await;
+        }
         for object in &bundle.objects {
             self.publish_prepared(object).await?;
         }

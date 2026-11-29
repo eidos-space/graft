@@ -742,12 +742,22 @@ pub(super) fn repo_file_parent_coverage(
     parent_states: &[CommitFileState],
 ) -> BTreeMap<LogId, Vec<(LSN, LSN)>> {
     let mut coverage = BTreeMap::<LogId, Vec<(LSN, LSN)>>::new();
+    let fork_ranges = std::cell::OnceCell::new();
     for parent_state in parent_states {
         for range in &parent_state.snapshot.ranges {
             // A forked physical volume can inherit an entire authenticated
             // parent range. A reused log name alone cannot establish coverage.
             if parent_state.volume != state.volume
-                && (range.commits.is_empty() || !state.snapshot.ranges.contains(range))
+                && (range.commits.is_empty()
+                    || !fork_ranges
+                        .get_or_init(|| {
+                            state
+                                .snapshot
+                                .ranges
+                                .iter()
+                                .collect::<std::collections::HashSet<_>>()
+                        })
+                        .contains(range))
             {
                 continue;
             }

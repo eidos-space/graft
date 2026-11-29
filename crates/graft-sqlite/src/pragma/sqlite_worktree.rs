@@ -2239,7 +2239,12 @@ impl ImportTarget {
                 writer: runtime.volume_writer(volume.vid.clone())?,
                 vid: volume.vid,
                 cleanup_on_error: true,
-                inherited: Some(base.snapshot.clone()),
+                inherited: base
+                    .snapshot
+                    .ranges
+                    .iter()
+                    .all(|range| !range.commits.is_empty())
+                    .then(|| base.snapshot.clone()),
             });
         }
 
