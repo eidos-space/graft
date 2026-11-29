@@ -1060,6 +1060,42 @@ impl EncryptedRemote {
             for pack in &packs {
                 self.publish_bounded_pack(pack).await?;
             }
+            if path.starts_with("refs/heads/")
+                && let Some(plan) = super::encrypted_plan::current()
+            {
+                let bundle = {
+                    let mut plan = plan.lock().unwrap();
+                    if plan.sealed
+                        || plan.disabled
+                        || plan.bytes > self.budget.max_ciphertext_spool.min(64 * 1024 * 1024)
+                        || plan.objects.len() + plan.hints.len() > 256
+                    {
+                        None
+                    } else {
+                        plan.sealed = true;
+                        if let Some(trace) = plan.trace.take() {
+                            trace.finish(&[
+                                ("retained_ciphertext_bytes", plan.bytes),
+                                ("objects", plan.objects.len() as u64),
+                            ]);
+                        }
+                        Some(crate::e2ee::PreparedReceiveBundle {
+                            objects: std::mem::take(&mut plan.objects),
+                            hints: std::mem::take(&mut plan.hints),
+                        })
+                    }
+                };
+                if let Some(bundle) = bundle {
+                    return self
+                        .publish_typed_ref_with_bundle(
+                            path,
+                            observed,
+                            Some(parse_target(path, &replacement)?),
+                            Some(&bundle),
+                        )
+                        .await;
+                }
+            }
             self.flush_upload_plan(true).await?;
             return self.publish_ref(path, observed, Some(replacement)).await;
         }

@@ -261,6 +261,8 @@ pub struct RemoteCredentials {
     http_probe_client: Arc<RwLock<Option<reqwest::Client>>>,
     http_upload_client: Arc<RwLock<Option<reqwest::Client>>>,
     #[cfg(feature = "e2ee")]
+    pub(crate) encrypted_transport: Arc<RwLock<Option<reqwest::Client>>>,
+    #[cfg(feature = "e2ee")]
     encrypted_sessions: Arc<RwLock<HashMap<String, encrypted::SessionRegistration>>>,
 }
 
@@ -495,6 +497,8 @@ impl RemoteCredentials {
     pub fn explicit() -> Self {
         Self {
             mode: RemoteCredentialMode::Explicit,
+            #[cfg(feature = "e2ee")]
+            encrypted_transport: Arc::default(),
             http_bearer_tokens: Arc::default(),
             http_client: Arc::default(),
             http_probe_client: Arc::default(),
@@ -511,6 +515,8 @@ impl RemoteCredentials {
     pub fn environment() -> Self {
         Self {
             mode: RemoteCredentialMode::Environment,
+            #[cfg(feature = "e2ee")]
+            encrypted_transport: Arc::default(),
             http_bearer_tokens: Arc::default(),
             http_client: Arc::default(),
             http_probe_client: Arc::default(),
@@ -645,6 +651,7 @@ fn build_http_client() -> std::result::Result<reqwest::Client, reqwest::Error> {
         // Keep one warm idle connection per pool; completed parallel probes
         // must not occupy every relay slot needed by the next upload burst.
         .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(3))
         // Android resolves through the platform network service, not
         // /etc/resolv.conf. Hickory's Unix system configuration cannot load
         // there; reqwest's system resolver uses Android's getaddrinfo instead.

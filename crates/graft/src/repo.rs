@@ -146,6 +146,8 @@ struct TransferProgressDirectionCounters {
     declared_remaining_bytes: u64,
     last_emit: Option<Instant>,
     download_requests: std::collections::BTreeMap<(String, u64, u64), usize>,
+    #[cfg(feature = "e2ee")]
+    prepared_headers: std::collections::BTreeMap<String, (Vec<u8>, u64)>,
 }
 
 /// Observable work boundaries. Attached body counters are request-scoped,
@@ -524,6 +526,40 @@ pub(crate) fn plan_download_requests(requests: Vec<(String, std::ops::Range<u64>
             reporter.plan_remaining(TransferDirection::Download, bytes);
         }
     });
+}
+
+/// Keep at most 64 encrypted headers (about 1 MiB) for this progress operation.
+/// The consumer authenticates the bytes again using its active session key.
+#[cfg(feature = "e2ee")]
+pub(crate) fn retain_download_header(url: &str, header: &[u8], total: u64) -> bool {
+    ACTIVE_TRANSFER_PROGRESS.with(|active| {
+        let Some(reporter) = active.borrow().clone() else {
+            return false;
+        };
+        let mut counters = reporter.inner.counters.lock().unwrap();
+        let headers = &mut counters.download.prepared_headers;
+        if headers.len() >= 64 && !headers.contains_key(url) {
+            return false;
+        }
+        headers.insert(url.to_owned(), (header.to_vec(), total));
+        true
+    })
+}
+
+#[cfg(feature = "e2ee")]
+pub(crate) fn prepared_download_header(url: &str) -> Option<(Vec<u8>, u64)> {
+    ACTIVE_TRANSFER_PROGRESS.with(|active| {
+        let reporter = active.borrow().clone()?;
+        reporter
+            .inner
+            .counters
+            .lock()
+            .unwrap()
+            .download
+            .prepared_headers
+            .get(url)
+            .cloned()
+    })
 }
 
 #[cfg(feature = "e2ee")]

@@ -417,7 +417,6 @@ impl RepositoryCommandService {
     pub fn execute(&mut self, command: RepositoryCommand) -> Result<Option<String>, ErrCtx> {
         #[cfg(any(unix, windows))]
         let _mutation = self.mutation_guard()?;
-        self.credentials.reset_http_clients();
         let runtime = self.file.runtime().clone();
         command.command.eval(&runtime, &mut self.file)
     }
@@ -449,7 +448,6 @@ impl RepositoryCommandService {
     ) -> Result<graft::repo::PushOutcome, ErrCtx> {
         #[cfg(any(unix, windows))]
         let _mutation = self.mutation_guard()?;
-        self.credentials.reset_http_clients();
         let repo = self.repository()?;
         if repo.branch_target(intent.branch())?.as_deref() != Some(intent.commit()) {
             return Err(graft::repo::RepoErr::from(graft::remote::RemoteErr::from(

@@ -148,7 +148,11 @@ impl EncryptedHttpClient {
                 }
             }
         }
-        let body = crate::e2ee::upload::progress_body(futures::stream::iter(streams).flatten());
+        crate::repo::plan_remaining_transfer(crate::repo::TransferDirection::Upload, total);
+        let body = crate::e2ee::upload::progress_body_with_length(
+            futures::stream::iter(streams).flatten(),
+            Some(total),
+        );
         let mut url = self.base.clone();
         {
             let mut path = url

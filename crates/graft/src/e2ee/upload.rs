@@ -198,12 +198,6 @@ impl PreparedEncryptedObject {
 /// Capture the operation's reporter before reqwest polls the body on its runtime.
 /// E2EE discovers dependencies incrementally, so a request length is not a final
 /// operation total. Count only bytes handed to the transport, including retries.
-pub(super) fn progress_body(
-    stream: impl futures::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static,
-) -> reqwest::Body {
-    progress_body_with_length(stream, None)
-}
-
 pub(super) fn progress_body_with_length(
     stream: impl futures::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static,
     length: Option<u64>,
