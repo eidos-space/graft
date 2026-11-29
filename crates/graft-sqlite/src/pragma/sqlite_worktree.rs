@@ -2188,6 +2188,7 @@ struct ImportTarget {
     vid: VolumeId,
     writer: VolumeWriter,
     cleanup_on_error: bool,
+    inherited: Option<RepoSnapshot>,
 }
 
 impl ImportTarget {
@@ -2201,6 +2202,7 @@ impl ImportTarget {
                     vid: base.volume.clone(),
                     writer: runtime.volume_writer(base.volume.clone())?,
                     cleanup_on_error: false,
+                    inherited: None,
                 });
             }
 
@@ -2224,6 +2226,7 @@ impl ImportTarget {
                         vid: volume.vid,
                         writer,
                         cleanup_on_error: true,
+                        inherited: None,
                     }),
                     Err(error) => {
                         let _ = runtime.volume_delete(&volume.vid);
@@ -2236,6 +2239,7 @@ impl ImportTarget {
                 writer: runtime.volume_writer(volume.vid.clone())?,
                 vid: volume.vid,
                 cleanup_on_error: true,
+                inherited: Some(base.snapshot.clone()),
             });
         }
 
@@ -2244,6 +2248,7 @@ impl ImportTarget {
             writer: runtime.volume_writer(volume.vid.clone())?,
             vid: volume.vid,
             cleanup_on_error: true,
+            inherited: None,
         })
     }
 
@@ -2259,10 +2264,22 @@ impl ImportTarget {
             }
         };
         self.cleanup_on_error = false;
-        Ok(CommitFileState {
-            volume: self.vid,
-            snapshot: repo_snapshot_with_commit_hashes(runtime, reader.snapshot())?,
-        })
+        let snapshot = if let Some(base) = self.inherited {
+            // A local fork rewrites its log IDs for independent writers. Only
+            // its new commit changed pages. Keep the parent's immutable storage
+            // identities in the repository snapshot for the inherited bytes.
+            let snapshot = reader.snapshot();
+            let (log, lsn) = snapshot
+                .head()
+                .ok_or_else(|| ErrCtx::InvalidCommand("missing committed SQLite delta".into()))?;
+            let delta = graft::snapshot::Snapshot::new(log.clone(), lsn..=lsn, snapshot.page_count);
+            let mut result = repo_snapshot_with_commit_hashes(runtime, &delta)?;
+            result.ranges.extend(base.ranges);
+            result
+        } else {
+            repo_snapshot_with_commit_hashes(runtime, reader.snapshot())?
+        };
+        Ok(CommitFileState { volume: self.vid, snapshot })
     }
 }
 
@@ -2292,6 +2309,47 @@ mod tests {
 
     fn test_runtime() -> Runtime {
         setup_graft_temporary(RemoteConfig::Memory, None).unwrap()
+    }
+
+    #[test]
+    fn editing_a_fork_publishes_only_the_new_sqlite_commit() {
+        let runtime = test_runtime();
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        let page =
+            |value| Page::from_buf(bytes::Bytes::from(vec![value; PAGESIZE.as_usize()])).unwrap();
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        for number in 1..=3 {
+            writer
+                .write_page(PageIdx::try_new(number).unwrap(), page(1))
+                .unwrap();
+        }
+        let snapshot = writer.commit().unwrap().snapshot().clone();
+        let base = CommitFileState {
+            volume: volume.vid.clone(),
+            snapshot: repo_snapshot_with_commit_hashes(&runtime, &snapshot).unwrap(),
+        };
+        // A different writer advances the local volume. Fork the exact base.
+        let mut other = runtime.volume_writer(volume.vid).unwrap();
+        other
+            .write_page(PageIdx::try_new(1).unwrap(), page(9))
+            .unwrap();
+        other.commit().unwrap();
+        let mut fork = ImportTarget::open(&runtime, Some(&base)).unwrap();
+        fork.writer
+            .write_page(PageIdx::try_new(3).unwrap(), page(2))
+            .unwrap();
+        let result = fork.commit(&runtime).unwrap();
+        let delta = repo_file_delta_snapshot(&result, std::slice::from_ref(&base));
+        assert_eq!(delta.expected_commit_count(), 1);
+        let reader = runtime.snapshot_reader(result.snapshot.to_snapshot());
+        assert_eq!(
+            reader.read_page(PageIdx::try_new(1).unwrap()).unwrap(),
+            page(1)
+        );
+        assert_eq!(
+            reader.read_page(PageIdx::try_new(3).unwrap()).unwrap(),
+            page(2)
+        );
     }
 
     #[test]
