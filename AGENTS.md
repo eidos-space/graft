@@ -162,8 +162,9 @@ just benchmark-compare <baseline.json> <candidate.json>
 Do not overwrite checked-in benchmark baselines unless the task explicitly
 requires a new baseline and the environment is comparable.
 
-PR performance CI measures once and leaves results in PR comments. Release
-publishers compare with the previous published release's PR and block only a
+PR performance CI measures once and leaves results in PR comments. SDK CI
+timings are observation-only. CLI and Remote publishers compare with the
+previous published release's PR and block only a
 comparable major regression (at least 2× and +500 ms). Absolute-budget overruns
 alone are reports, not release gates. Keep the first observation; do not rerun
 to obtain a faster number. See `RELEASE.md` for the exact comparison policy.

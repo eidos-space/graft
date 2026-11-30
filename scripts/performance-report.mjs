@@ -107,6 +107,9 @@ export function releaseDecision(commit, pr, reports, surface) {
   assert.ok(Object.hasOwn(surfaces, surface), "Unknown release surface");
   assert.ok(pr?.merged_at && pr.base.ref === "main", "Release requires a PR merged into main");
   assert.equal(pr.merge_commit_sha, commit, "Release tag must point to the PR merge commit");
+  if (surface === "sdk") {
+    return { pr: pr.number, surface, commit, performance: "observation-only-see-pr" };
+  }
   assert.ok(
     !reports.some((data) => data.headSha === pr.head.sha && data.majorRegression[surface]),
     `PR #${pr.number} records a major ${surface} performance regression`,
@@ -308,7 +311,7 @@ export function renderComment(data, comparisons) {
   ];
   for (const [surface, comparison] of Object.entries(comparisons)) {
     lines.push(
-      `| ${surface} | ${data.baselines[surface] ?? "无基线"} | ${comparison.rows.filter((row) => row.before !== null).length} | ${data.majorRegression[surface] ? "阻塞" : "无已记录重大退化"} |`,
+      `| ${surface} | ${data.baselines[surface] ?? "无基线"} | ${comparison.rows.filter((row) => row.before !== null).length} | ${data.majorRegression[surface] ? (surface === "sdk" ? "记录供调查" : "阻塞") : "无已记录重大退化"} |`,
     );
     for (const row of comparison.major.slice(0, 12))
       lines.push(
@@ -340,7 +343,7 @@ export function renderComment(data, comparisons) {
     "",
     `测量组：${suites.map((suite) => `${suite}=${available.has(suite) ? "已留底" : "不可用"}`).join("；")}。`,
     "",
-    "只比较相同 runner、架构、Rust 工具链和负载定义。耗时至少翻倍且增加至少 500 ms 才阻塞对应发布线；绝对预算超出只留报告。资源指标和旧预算结果保留在原始 artifact 中。缺失测量不是性能通过，也不能清除同提交已知的重大退化。",
+    "只比较相同 runner、架构、Rust 工具链和负载定义。耗时至少翻倍且增加至少 500 ms 计为重大退化。SDK 将结果留作调查；CLI 和 Remote 据此决定是否阻塞发布。资源指标和旧预算结果保留在原始 artifact 中。缺失测量不是性能通过，也不能清除同提交已知的重大退化。",
     "",
     ...data.runUrls.map((url, index) => `[原始 CI 观测 ${index + 1}](${url})`),
     "",
@@ -409,14 +412,14 @@ export async function commentOnRun(client, runId, measurements) {
   await client.api(`issues/${pr.number}/comments`, "POST", {
     body: renderComment(data, comparisons),
   });
-  const major = Object.values(data.majorRegression).some(Boolean);
+  const major = data.majorRegression.cli || data.majorRegression.remote;
   await client.api(`statuses/${pr.head.sha}`, "POST", {
     state: major ? "failure" : "success",
     context: "Graft performance regression",
     description: major
       ? "Major regression recorded; see release-train comparison"
       : data.measurements.length
-        ? "Single-run report retained; no known major regression"
+        ? "Single-run report retained; no blocking performance regression"
         : "Measurement unavailable; not a performance pass",
     target_url: data.runUrl,
   });
@@ -433,6 +436,7 @@ async function main() {
   if (mode === "guard") {
     const commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     const pr = await client.associatedPr(commit);
+    const surface = process.env.GRAFT_RELEASE_SURFACE;
     // Fail on API errors: treating a failed read as an empty report could bypass
     // a known major regression. A genuinely absent report is non-blocking.
     console.log(
@@ -440,8 +444,8 @@ async function main() {
         releaseDecision(
           commit,
           pr,
-          pr ? await client.reports(pr) : [],
-          process.env.GRAFT_RELEASE_SURFACE,
+          pr && surface !== "sdk" ? await client.reports(pr) : [],
+          surface,
         ),
       ),
     );

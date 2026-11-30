@@ -48,7 +48,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require merged PR and reject recorded major regressions
+      - name: Require the exact release PR merge commit
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
