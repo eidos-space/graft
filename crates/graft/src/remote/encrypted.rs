@@ -620,6 +620,17 @@ impl EncryptedRemote {
                 ("complete", u64::from(declare)),
             ]);
         }
+        self.publish_planned_objects(&objects, &hints, declare)
+            .await
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn publish_planned_objects(
+        &self,
+        objects: &[PreparedEncryptedObject],
+        hints: &[RoutingHint],
+        declare: bool,
+    ) -> Result<()> {
         let mut prepared = Vec::new();
         let mut remaining = 0u64;
         for object in objects {
@@ -636,7 +647,7 @@ impl EncryptedRemote {
                         ))?;
                 Some(
                     self.client
-                        .prepare_object_multipart(&object, provider.clone())
+                        .prepare_object_multipart(object, provider.clone())
                         .await?,
                 )
             } else {
@@ -670,10 +681,10 @@ impl EncryptedRemote {
                     }
                 }
             } else {
-                self.publish_prepared_now(&object).await?;
+                self.publish_prepared_now(object).await?;
             }
         }
-        for hint in &hints {
+        for hint in hints {
             self.client.publish_hint(hint).await?;
         }
         Ok(())
@@ -972,6 +983,12 @@ impl EncryptedRemote {
         &self,
         bundle: &crate::e2ee::PreparedReceiveBundle,
     ) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        if bundle.complete_upload_plan {
+            return self
+                .publish_planned_objects(&bundle.objects, &bundle.hints, true)
+                .await;
+        }
         for object in &bundle.objects {
             self.publish_prepared(object).await?;
         }
@@ -1050,15 +1067,47 @@ impl EncryptedRemote {
             .transpose()?
             .unwrap_or_default();
         #[cfg(any(unix, windows))]
-        if super::encrypted_plan::current().is_some_and(|plan| {
-            let plan = plan.lock().unwrap();
-            !plan.sealed && !plan.disabled
-        }) {
+        if let Some(plan) = super::encrypted_plan::current() {
             for object in objects {
                 self.put_chunks(&object.path, object.chunks.clone()).await?;
             }
             for pack in &packs {
                 self.publish_bounded_pack(pack).await?;
+            }
+            if path.starts_with("refs/heads/") {
+                let bundle = {
+                    let mut plan = plan.lock().unwrap();
+                    if plan.sealed
+                        || plan.disabled
+                        || plan.bytes > self.budget.max_ciphertext_spool.min(64 * 1024 * 1024)
+                        || plan.objects.len() + plan.hints.len() > 256
+                    {
+                        None
+                    } else {
+                        plan.sealed = true;
+                        if let Some(trace) = plan.trace.take() {
+                            trace.finish(&[
+                                ("retained_ciphertext_bytes", plan.bytes),
+                                ("objects", plan.objects.len() as u64),
+                            ]);
+                        }
+                        Some(crate::e2ee::PreparedReceiveBundle {
+                            complete_upload_plan: true,
+                            objects: std::mem::take(&mut plan.objects),
+                            hints: std::mem::take(&mut plan.hints),
+                        })
+                    }
+                };
+                if let Some(bundle) = bundle {
+                    return self
+                        .publish_typed_ref_with_bundle(
+                            path,
+                            observed,
+                            Some(parse_target(path, &replacement)?),
+                            Some(&bundle),
+                        )
+                        .await;
+                }
             }
             self.flush_upload_plan(true).await?;
             return self.publish_ref(path, observed, Some(replacement)).await;
@@ -1101,8 +1150,11 @@ impl EncryptedRemote {
             return self.publish_ref(path, observed, Some(replacement)).await;
         }
         let operation = self.client.operation().await?;
-        let mut bundle =
-            crate::e2ee::PreparedReceiveBundle { objects: Vec::new(), hints: Vec::new() };
+        let mut bundle = crate::e2ee::PreparedReceiveBundle {
+            complete_upload_plan: false,
+            objects: Vec::new(),
+            hints: Vec::new(),
+        };
         let mut spool_length = 0_u64;
         for object in objects {
             let prepared = self

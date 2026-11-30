@@ -676,7 +676,13 @@ impl EncryptedHttpClient {
         {
             return Err(EncryptedHttpError::InvalidEndpoint);
         }
-        let client = transfer_client(TRANSFER_TIMEOUT)?;
+        let client = {
+            let mut pool = credentials.encrypted_transport.write();
+            if pool.is_none() {
+                *pool = Some(transfer_client(TRANSFER_TIMEOUT)?);
+            }
+            pool.as_ref().expect("initialized transport").clone()
+        };
         Ok(Self {
             base,
             remote_name,
@@ -1124,7 +1130,7 @@ impl EncryptedHttpClient {
     ) -> Result<Vec<(String, Range<u64>)>> {
         let operation = self.operation().await?;
         let key = object::remote_key(operation.root()?, logical)?;
-        let (reader, header, _) = self
+        let (reader, header, total) = self
             .fetch_object_header(&operation, &key)
             .await?
             .ok_or(EncryptedHttpError::ProtocolMismatch)?;
@@ -1154,6 +1160,9 @@ impl EncryptedHttpClient {
                 object::PREFIX_LENGTH as u64..header.len() as u64,
             ),
         ];
+        if body.is_some() && crate::repo::retain_download_header(&key, &header, total) {
+            requests.clear();
+        }
         if let Some(body) = body {
             requests.push((key, body));
         }
@@ -1176,7 +1185,10 @@ impl EncryptedHttpClient {
         }
         let operation = self.operation().await?;
         let remote = object::remote_key(operation.root()?, logical)?;
-        let Some(reader) = self.object_header(&operation, &remote).await? else {
+        let Some(reader) = self
+            .payload_header(&operation, &remote, !range.is_empty())
+            .await?
+        else {
             return Ok(None);
         };
         if reader.logical_key() != logical {
@@ -1210,7 +1222,7 @@ impl EncryptedHttpClient {
     ) -> Result<Option<DownloadedEncryptedObject>> {
         let operation = self.operation().await?;
         let remote = object::remote_key(operation.root()?, logical)?;
-        let Some(reader) = self.object_header(&operation, &remote).await? else {
+        let Some(reader) = self.payload_header(&operation, &remote, true).await? else {
             return Ok(None);
         };
         if reader.logical_key() != logical {
@@ -1288,6 +1300,26 @@ impl EncryptedHttpClient {
             maximum_plaintext,
         )
         .await
+    }
+
+    async fn payload_header(
+        &self,
+        operation: &SessionOperation,
+        remote: &str,
+        reads_body: bool,
+    ) -> Result<Option<ObjectReader>> {
+        if reads_body
+            && let Some((header, total)) =
+                crate::repo::prepared_download_header(self.raw_url(remote)?.as_str())
+        {
+            return Ok(Some(ObjectReader::discover(
+                operation.root()?,
+                remote,
+                &header,
+                total,
+            )?));
+        }
+        self.object_header(operation, remote).await
     }
 
     async fn object_header(
@@ -1550,6 +1582,7 @@ fn transfer_client(timeout: Duration) -> Result<reqwest::Client> {
         .http1_only()
         .hickory_dns(!cfg!(target_os = "android"))
         .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(60))
         .timeout(timeout)

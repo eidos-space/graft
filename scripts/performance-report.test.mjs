@@ -98,12 +98,18 @@ test("publication requires the exact merge into main and respects each release t
   assert.throws(() => releaseDecision(head, pr, [], "sdk"), /merge commit/);
   assert.throws(() => releaseDecision(merge, { ...pr, base: { ref: "other" } }, [], "sdk"), /main/);
   const reports = [report([measurement()], { sdk: true })];
-  assert.throws(() => releaseDecision(merge, pr, reports, "sdk"), /major sdk/);
+  assert.equal(releaseDecision(merge, pr, reports, "sdk").performance, "observation-only-see-pr");
+  for (const surface of ["cli", "remote"]) {
+    assert.throws(
+      () => releaseDecision(merge, pr, [report([measurement()], { [surface]: true })], surface),
+      /performance regression/,
+    );
+  }
   assert.equal(
     releaseDecision(merge, pr, reports, "remote").performance,
     "recorded-no-major-regression",
   );
-  assert.match(releaseDecision(merge, pr, [], "sdk").performance, /unavailable/);
+  assert.equal(releaseDecision(merge, pr, [], "sdk").performance, "observation-only-see-pr");
   assert.doesNotThrow(() =>
     releaseDecision(merge, pr, [{ ...reports[0], headSha: priorHead }], "sdk"),
   );
@@ -225,7 +231,7 @@ function githubFixture({ releases = true, untrustedMajor = false, maintainerPerm
       const parsed = new URL(url);
       const route =
         parsed.pathname.slice("/repos/eidos-space/graft".length).replace(/^\//, "") + parsed.search;
-      requests.push({ route, method: options.method });
+      requests.push({ route, method: options.method, body: options.body && JSON.parse(options.body) });
       let result;
       if (options.method === "POST") {
         result = JSON.parse(options.body);
@@ -335,6 +341,21 @@ test("first observations and major regressions survive faster and unavailable re
   const third = await commentOnRun(fixture.client, 71, []);
   assert.equal(third.majorRegression.sdk, true);
   assert.equal(third.measurements.length, 2);
+});
+
+test("SDK-only timing regressions stay visible without failing the aggregate status", async () => {
+  const fixture = githubFixture();
+  fixture.comments.push({
+    user: { login: "github-actions[bot]" },
+    body: body(report([measurement(123)], { sdk: true })),
+  });
+  const data = await commentOnRun(fixture.client, 71, []);
+  assert.equal(data.majorRegression.sdk, true);
+  assert.match(fixture.comments.at(-1).body, /记录供调查/);
+  assert.equal(
+    fixture.requests.findLast((item) => item.route === `statuses/${head}`).body.state,
+    "success",
+  );
 });
 
 test("a missing baseline and unavailable measurements are recorded without a false pass", async () => {

@@ -178,8 +178,11 @@ async function scenario(mode) {
     const plannedUpload = process.env.GRAFT_PROGRESS_SYNC !== "0" && ["initial-upload", "retry-upload", "push"].includes(label);
     if (plannedUpload) {
       if (label === "initial-upload") {
-        const sent = JSON.parse(readFileSync(capture)).slice(captureStart).filter((request) => request.method === "PUT" && /\/(raw-if-not-exists\/e2ee\/(objects|packs|indexes|files|commits|segments)|multipart-part)\//.test(request.path));
-        assert.ok(sent.length > 1, "the plan must span multiple payload requests");
+        const sent = JSON.parse(readFileSync(capture)).slice(captureStart).filter((request) => mode === "aggregate"
+          ? request.method === "POST" && request.path.includes("/e2ee/receive-bundle/")
+          : request.method === "PUT" && /\/(raw-if-not-exists\/e2ee\/(objects|packs|indexes|files|commits|segments)|multipart-part)\//.test(request.path));
+        if (mode === "aggregate") assert.equal(sent.length, 1, "one bundle must carry the planned objects");
+        else assert.ok(sent.length > 1, "primitive transfers must span multiple payload requests");
         assert.equal(sent.reduce((total, request) => total + request.body.length / 2, 0), planned.at(-1).totalBytes, "server body bytes differ from complete inventory");
       }
       assert.ok(planned.length >= 2, `${label}: no full upload inventory`);
@@ -327,7 +330,7 @@ async function scenario(mode) {
     await checkout.applyMerge({ revision: "origin/main", planToken: checkoutPlan.plan_token });
     assert.deepEqual(readFileSync(join(worktrees.get(checkout), "attachment.bin")), payload);
     const requests = JSON.parse(readFileSync(capture));
-    assert.ok(requests.some((request) => request.path.includes(mode === "aggregate" && process.env.GRAFT_PROGRESS_SYNC === "0" ? "/e2ee/receive-bundle/" : mode === "multipart" ? "/multipart-part/" : "/raw-if-not-exists/e2ee/files/")), `missing ${mode} transport`);
+    assert.ok(requests.some((request) => request.path.includes(mode === "aggregate" ? "/e2ee/receive-bundle/" : mode === "multipart" ? "/multipart-part/" : "/raw-if-not-exists/e2ee/files/")), `missing ${mode} transport`);
   } finally {
     for (const value of repositories.reverse()) await value.close();
     for (const value of authorities) await value.disconnect();

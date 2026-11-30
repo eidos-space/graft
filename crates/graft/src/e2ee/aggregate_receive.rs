@@ -3,6 +3,7 @@ use futures::{Stream, StreamExt};
 use std::pin::Pin;
 
 pub(crate) struct PreparedReceiveBundle {
+    pub complete_upload_plan: bool,
     pub objects: Vec<PreparedEncryptedObject>,
     pub hints: Vec<super::super::RoutingHint>,
 }
@@ -148,7 +149,13 @@ impl EncryptedHttpClient {
                 }
             }
         }
-        let body = crate::e2ee::upload::progress_body(futures::stream::iter(streams).flatten());
+        if bundle.complete_upload_plan {
+            crate::repo::plan_remaining_transfer(crate::repo::TransferDirection::Upload, total);
+        }
+        let body = crate::e2ee::upload::progress_body_with_length(
+            futures::stream::iter(streams).flatten(),
+            Some(total),
+        );
         let mut url = self.base.clone();
         {
             let mut path = url

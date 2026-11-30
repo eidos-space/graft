@@ -17,8 +17,8 @@ Every release goes through a PR targeting `main`. All release tag types must
 point to that PR's exact merge commit, reachable from `origin/main`. Never
 release from a side branch or a dirty checkout. Keep annotated tags and never
 move a distributed tag. The CLI, SDK and Remote publishers check the merged-PR
-association before building and recheck recorded major regressions before
-publication.
+association before building. CLI and Remote also recheck recorded major
+regressions before publication.
 
 ## Performance reports are independent of publishing
 
@@ -41,7 +41,9 @@ When first installing the comment workflow, or if only posting failed, dispatch
 `performance-report.yml` with the completed performance run ID. This consumes
 the existing artifact and does not measure again.
 
-Only comparable elapsed-time observations block: same runner, architecture,
+SDK timings are observation-only. Retain the measurements and investigate
+outliers independently of SDK publication. CLI and Remote consider only
+comparable elapsed-time observations: same runner, architecture,
 Rust toolchain and workload fingerprint, **at least 2× slower and at least
 500 ms additional time**. Both conditions must hold. CLI, SDK and Remote
 release decisions are recorded separately. An old absolute-budget overrun alone

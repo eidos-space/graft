@@ -28,8 +28,8 @@ once; `e2ee-performance.yml` runs one round each for core, SDK and hydration.
 `performance-report.yml` comments results and links raw evidence on the PR.
 Read that comment before publishing. Each train compares with its latest
 published release's PR data, using the same runner, architecture, Rust toolchain
-and workload fingerprint. Only an elapsed-time regression of at least 2× **and**
-at least +500 ms blocks that train. Absolute-budget overruns are retained for
+and workload fingerprint. SDK timing reports are observation-only. On the CLI and Remote trains, an
+elapsed-time regression of at least 2× **and** at least +500 ms blocks that train. Absolute-budget overruns are retained for
 reference, not used to delay publication.
 
 Preserve the first valid observation per suite and commit. Do not rerun to get

@@ -38,6 +38,12 @@ pub struct ObservedRemoteBranchHead {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ObservedRemoteBranchHead {
+    /// Share the observed endpoint and its verified descriptor with snapshot
+    /// transfers belonging to the same push.
+    pub fn remote_store(&self) -> &Remote {
+        &self.store
+    }
+
     pub fn head(&self) -> Option<&str> {
         self.head.as_deref()
     }
