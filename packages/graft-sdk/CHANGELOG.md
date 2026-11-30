@@ -3,6 +3,14 @@
 This changelog covers the independently versioned `@eidos.space/graft` package. Core Graft CLI and
 SQLite extension releases are documented in the repository-level `CHANGELOG.md`.
 
+## Graft SDK 0.3.42 — 2026-12-01
+
+### Changed
+
+- When devices take turns editing the same SQLite database, a push reuses the history already present on the remote and uploads the new changes.
+- Encrypted sync reuses remote capability checks within a push and batches eligible transfers. Byte progress stays indeterminate when the transfer size is unknown.
+- Existing repositories and clients can continue to read the resulting snapshots.
+
 ## Graft SDK 0.3.41 — 2026-11-28
 
 ### Changed
