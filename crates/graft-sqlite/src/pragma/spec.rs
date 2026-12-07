@@ -13,13 +13,12 @@ pub enum DiffMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoRowPageSpec {
-    pub(super) limit: usize,
-    pub(super) after: Option<String>,
+    pub(crate) limit: usize,
+    pub(crate) after: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonLogMode {
-    LegacyArray,
     WithStatus,
 }
 
@@ -42,25 +41,19 @@ pub enum JsonTagsMode {
     WithStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JsonFetchAsyncMode {
-    LegacyId,
-    WithStatus,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoDiffSpec {
-    pub(super) mode: DiffMode,
-    pub(super) kind: Option<RepoTrackedPathKind>,
-    pub(super) target: RepoDiffTarget,
-    pub(super) content: Option<RepoTextContentSpec>,
-    pub(super) table: Option<String>,
-    pub(super) row_page: Option<RepoRowPageSpec>,
+    pub(crate) mode: DiffMode,
+    pub(crate) kind: Option<RepoTrackedPathKind>,
+    pub(crate) target: RepoDiffTarget,
+    pub(crate) content: Option<RepoTextContentSpec>,
+    pub(crate) table: Option<String>,
+    pub(crate) row_page: Option<RepoRowPageSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RepoTextContentSpec {
-    pub(super) max_bytes: ByteUnit,
+    pub(crate) max_bytes: ByteUnit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,50 +81,50 @@ pub(crate) enum RepoDiffTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoAddSpec {
-    pub(super) path: Option<PathBuf>,
-    pub(super) force: bool,
-    pub(super) all: bool,
-    pub(super) kind: Option<RepoTrackedPathKind>,
-    pub(super) with_status: bool,
-    pub(super) expected_head: Option<Option<String>>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) force: bool,
+    pub(crate) all: bool,
+    pub(crate) kind: Option<RepoTrackedPathKind>,
+    pub(crate) with_status: bool,
+    pub(crate) expected_head: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoInitSpec {
-    pub(super) worktree: Option<PathBuf>,
+    pub(crate) worktree: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoRemoveSpec {
-    pub(super) path: Option<PathBuf>,
-    pub(super) cached: bool,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) cached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoAuditSpec {
-    pub(super) repair: bool,
-    pub(super) remote: Option<String>,
+    pub(crate) repair: bool,
+    pub(crate) remote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LargeFilePruneSpec {
-    pub(super) dry_run: bool,
+    pub(crate) dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StorageGcSpec {
-    pub(super) dry_run: bool,
+    pub(crate) dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LargeFileFetchSpec {
-    pub(super) remote: Option<String>,
-    pub(super) rev: Option<String>,
+    pub(crate) remote: Option<String>,
+    pub(crate) rev: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LargeFileStatusSpec {
-    pub(super) rev: Option<String>,
+    pub(crate) rev: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,13 +135,13 @@ pub(crate) enum RepoCheckoutSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoRestoreSpec {
-    pub(super) source: Option<String>,
-    pub(super) expected_head: Option<String>,
-    pub(super) require_clean: bool,
-    pub(super) staged: bool,
-    pub(super) all: bool,
-    pub(super) kind: Option<RepoTrackedPathKind>,
-    pub(super) path: Option<PathBuf>,
+    pub(crate) source: Option<String>,
+    pub(crate) expected_head: Option<String>,
+    pub(crate) require_clean: bool,
+    pub(crate) staged: bool,
+    pub(crate) all: bool,
+    pub(crate) kind: Option<RepoTrackedPathKind>,
+    pub(crate) path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

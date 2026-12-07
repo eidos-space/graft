@@ -348,6 +348,60 @@ impl<'a> TableScanner<'a> {
         Ok(pages)
     }
 
+    /// Return `(interior_pages, leaf_pages_in_rowid_order)` by descending only interior pages,
+    /// using `SQLite`'s balanced B-tree invariant so leaf pages are not read during topology walk.
+    pub fn table_btree_pages(
+        &self,
+        root_page: u32,
+    ) -> Result<(std::collections::BTreeSet<u32>, Vec<u32>), ParseError> {
+        let mut leaf_depth = 0_usize;
+        let mut cur = root_page;
+        loop {
+            let (full_page, header_offset, header) = self.read_table_page(cur)?;
+            match header.page_type {
+                13 => break,
+                5 => {
+                    leaf_depth += 1;
+                    if leaf_depth > 64 {
+                        return Err(ParseError::InvalidPage);
+                    }
+                    let next = if header.num_cells > 0 {
+                        let page_bytes = full_page.as_ref();
+                        let ptr_offset = header_offset + header.header_size();
+                        if ptr_offset + 2 > page_bytes.len() {
+                            return Err(ParseError::InvalidCell);
+                        }
+                        let cell_offset = usize::from(u16::from_be_bytes([
+                            page_bytes[ptr_offset],
+                            page_bytes[ptr_offset + 1],
+                        ]));
+                        Self::parse_table_interior_cell(&page_bytes[cell_offset..])?
+                            .ok_or(ParseError::InvalidCell)?
+                            .left_child
+                    } else {
+                        header.right_child_ptr.ok_or(ParseError::InvalidPage)?
+                    };
+                    cur = next;
+                }
+                _ => return Err(ParseError::InvalidPage),
+            }
+        }
+        let mut interior = std::collections::BTreeSet::new();
+        let mut leaves = Vec::new();
+        if leaf_depth == 0 {
+            leaves.push(root_page);
+            return Ok((interior, leaves));
+        }
+        self.collect_table_btree_pages_at_depth(
+            root_page,
+            0,
+            leaf_depth,
+            &mut interior,
+            &mut leaves,
+        )?;
+        Ok((interior, leaves))
+    }
+
     /// Consume the scanner and return a rowid-ordered, leaf-at-a-time stream.
     pub fn into_row_stream(self, root_page: u32) -> Result<TableRowStream<'a>, ParseError> {
         let mut leaf_pages = Vec::new();
@@ -414,6 +468,16 @@ impl<'a> TableScanner<'a> {
         let mut matched = BTreeSet::new();
         self.collect_btree_candidate_pages(root_page, candidates, &mut matched)?;
         Ok(matched)
+    }
+
+    /// Return every page owned by a table or index B-tree without reading leaf pages.
+    ///
+    /// Uses `SQLite`'s height-balanced B-tree property: inspecting the first child of each
+    /// interior level tells us whether all siblings are leaves, avoiding leaf page I/O.
+    pub fn btree_all_pages(&self, root_page: u32) -> Result<Vec<u32>, ParseError> {
+        let mut pages = Vec::new();
+        self.collect_btree_all_pages(root_page, &mut pages)?;
+        Ok(pages)
     }
 
     /// Decode all records stored directly on one index B-tree page.
@@ -576,6 +640,54 @@ impl<'a> TableScanner<'a> {
         }
         for child in children {
             self.collect_btree_candidate_pages(child, candidates, matched)?;
+        }
+        Ok(())
+    }
+
+    fn collect_btree_all_pages(&self, page_num: u32, out: &mut Vec<u32>) -> Result<(), ParseError> {
+        let (full_page, header_offset, header) = self.read_table_page(page_num)?;
+        out.push(page_num);
+        if matches!(header.page_type, 10 | 13) {
+            return Ok(());
+        }
+        if !matches!(header.page_type, 2 | 5) {
+            return Err(ParseError::InvalidPage);
+        }
+        let page_bytes = full_page.as_ref();
+        let mut children = Vec::with_capacity(usize::from(header.num_cells) + 1);
+        for cell_index in 0..header.num_cells {
+            let ptr_offset = header_offset + header.header_size() + usize::from(cell_index) * 2;
+            if ptr_offset + 2 > page_bytes.len() {
+                return Err(ParseError::InvalidCell);
+            }
+            let cell_offset = usize::from(u16::from_be_bytes([
+                page_bytes[ptr_offset],
+                page_bytes[ptr_offset + 1],
+            ]));
+            if cell_offset + 4 > page_bytes.len() {
+                return Err(ParseError::InvalidCell);
+            }
+            children.push(u32::from_be_bytes([
+                page_bytes[cell_offset],
+                page_bytes[cell_offset + 1],
+                page_bytes[cell_offset + 2],
+                page_bytes[cell_offset + 3],
+            ]));
+        }
+        children.push(header.right_child_ptr.ok_or(ParseError::InvalidPage)?);
+        let Some(first_child) = children.first().copied() else {
+            return Err(ParseError::InvalidPage);
+        };
+        let (_, _, first_header) = self.read_table_page(first_child)?;
+        if matches!(first_header.page_type, 10 | 13) {
+            out.extend(children);
+            return Ok(());
+        }
+        if !matches!(first_header.page_type, 2 | 5) {
+            return Err(ParseError::InvalidPage);
+        }
+        for child in children {
+            self.collect_btree_all_pages(child, out)?;
         }
         Ok(())
     }
@@ -853,6 +965,55 @@ impl<'a> TableScanner<'a> {
                 }
             }
             _ => return Err(ParseError::InvalidPage),
+        }
+        Ok(())
+    }
+
+    fn collect_table_btree_pages_at_depth(
+        &self,
+        page_num: u32,
+        depth: usize,
+        leaf_depth: usize,
+        interior: &mut std::collections::BTreeSet<u32>,
+        leaves: &mut Vec<u32>,
+    ) -> Result<(), ParseError> {
+        if depth == leaf_depth {
+            leaves.push(page_num);
+            return Ok(());
+        }
+        let (full_page, header_offset, header) = self.read_table_page(page_num)?;
+        if header.page_type != 5 {
+            return Err(ParseError::InvalidPage);
+        }
+        interior.insert(page_num);
+        let page_bytes = full_page.as_ref();
+        for cell_index in 0..header.num_cells {
+            let ptr_offset = header_offset + header.header_size() + usize::from(cell_index) * 2;
+            if ptr_offset + 2 > page_bytes.len() {
+                return Err(ParseError::InvalidCell);
+            }
+            let cell_offset = usize::from(u16::from_be_bytes([
+                page_bytes[ptr_offset],
+                page_bytes[ptr_offset + 1],
+            ]));
+            let cell = Self::parse_table_interior_cell(&page_bytes[cell_offset..])?
+                .ok_or(ParseError::InvalidCell)?;
+            self.collect_table_btree_pages_at_depth(
+                cell.left_child,
+                depth + 1,
+                leaf_depth,
+                interior,
+                leaves,
+            )?;
+        }
+        if let Some(right_child) = header.right_child_ptr {
+            self.collect_table_btree_pages_at_depth(
+                right_child,
+                depth + 1,
+                leaf_depth,
+                interior,
+                leaves,
+            )?;
         }
         Ok(())
     }

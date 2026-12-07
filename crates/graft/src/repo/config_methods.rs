@@ -160,7 +160,7 @@ impl Repository {
         config_entry(&config, key)
     }
 
-    pub(super) fn file_config(&self) -> Result<FileConfig> {
+    pub fn file_config(&self) -> Result<FileConfig> {
         Ok(self.config()?.files)
     }
 

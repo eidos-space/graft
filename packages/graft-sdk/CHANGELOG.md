@@ -3,6 +3,12 @@
 This changelog covers the independently versioned `@eidos.space/graft` package. Core Graft CLI and
 SQLite extension releases are documented in the repository-level `CHANGELOG.md`.
 
+## Graft SDK 0.3.43 — 2026-12-07
+
+- Incremental status, batch staging and path diffs reuse metadata across files.
+- Restoring a directory from an earlier revision recovers its tracked children even when the current path is a file. Batch restore checks parent directories before writing or deleting files.
+- SQLite row diffs retain row identity after `VACUUM`, and staging recognizes a database that replaces an ordinary file.
+
 ## Graft SDK 0.3.42 — 2026-12-01
 
 ### Changed

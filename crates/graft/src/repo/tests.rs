@@ -6546,3 +6546,39 @@ fn whole_upload_plan_spans_multiple_bodies_and_partial_attempt_invalidates_it() 
     });
     assert!(!events.lock().unwrap().last().unwrap().total_is_final);
 }
+
+#[test]
+fn prepare_artifact_keys_batch_propagates_cancellation_to_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let mut keys = Vec::new();
+    for i in 0..32 {
+        let key = format!("file-{i:02}.txt");
+        fs::write(dir.path().join(&key), format!("payload-{i}\n")).unwrap();
+        keys.push(key);
+    }
+
+    let token = CancellationToken::new();
+    token.cancel();
+
+    let err = with_cancellation(&token, || repo.prepare_artifact_keys_batch(&keys)).unwrap_err();
+    assert!(
+        matches!(err, RepoErr::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+
+    // Ensure workers stopped immediately without writing loose objects.
+    let objects_dir = repo.graft_dir().join("objects");
+    let mut loose_files = 0usize;
+    if let Ok(entries) = fs::read_dir(&objects_dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() && entry.file_name() != "pack" {
+                loose_files += fs::read_dir(entry.path()).map(|d| d.count()).unwrap_or(0);
+            }
+        }
+    }
+    assert_eq!(
+        loose_files, 0,
+        "cancelled batch workers must not write loose objects"
+    );
+}

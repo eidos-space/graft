@@ -50,7 +50,8 @@ use graft::{core::byte_unit::ByteUnit, remote::RemoteCredentialErr};
 use graft_sqlite::{
     error::ErrCtx,
     repo_service::{
-        RepositoryCommand, RepositoryCommandService, RepositoryMergePolicy as ServiceMergePolicy,
+        RepositoryCommand, RepositoryCommandService, RepositoryDiffMode, RepositoryDiffOptions,
+        RepositoryMergePolicy as ServiceMergePolicy,
         RepositoryResolveCellOptions as ServiceResolveCellOptions,
         RepositoryResolveOptions as ServiceResolveOptions,
         RepositoryResolveRow as ServiceResolveRow, RepositoryResolveSide as ServiceResolveSide,
@@ -1123,9 +1124,11 @@ struct TrackedFingerprint {
 #[derive(Default)]
 struct IncrementalStatusCache {
     initialized: bool,
+    repository_dirty: bool,
     index_metadata_initialized: bool,
     head_target: Option<String>,
     index: Index,
+    index_file_fingerprint: Option<Option<FileFingerprint>>,
     files: BTreeMap<String, CommitFileState>,
     artifacts: BTreeMap<String, CommitArtifactState>,
     tracked_fingerprints: BTreeMap<String, TrackedFingerprint>,
@@ -1168,6 +1171,26 @@ impl IncrementalStatusCache {
         let generation = self.generation;
         *self = Self::default();
         self.generation = generation;
+    }
+
+    fn mark_repository_changed(&mut self) {
+        if !self.initialized
+            || self
+                .status
+                .as_ref()
+                .is_none_or(|s| s.has_conflicts || s.merge_head.is_some())
+        {
+            self.invalidate();
+            return;
+        }
+        self.repository_dirty = true;
+        self.index_metadata_initialized = false;
+        self.index_file_fingerprint = None;
+        self.ignore_matcher = None;
+        self.tracked_ignored_paths = None;
+        self.conflict_proof = None;
+        self.conflict_analysis = None;
+        self.merge_base = None;
     }
 }
 
@@ -1406,16 +1429,14 @@ impl RepositorySession {
     }
 
     pub fn init(&self) -> Result<Value> {
-        self.execute_json_mutating("json_init", None)
+        self.execute_command_mutating(RepositoryCommand::init(), "init")
     }
 
     pub fn status(&self) -> Result<Value> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let incremental = refresh_incremental_status(service, status_cache)?;
             if incremental.status.has_conflicts {
-                return execute_json(service, "json_status", None);
+                return execute_json_command(service, RepositoryCommand::status_json(), "status");
             }
             let current_branch = service
                 .repository()
@@ -1427,11 +1448,7 @@ impl RepositorySession {
     }
 
     pub fn status_incremental(&self) -> Result<IncrementalStatusResult> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            refresh_incremental_status(service, status_cache)
-        })
+        self.with_service_and_cache(refresh_incremental_status)
     }
 
     /// Reads ref and repository format metadata without classifying the worktree.
@@ -1471,44 +1488,20 @@ impl RepositorySession {
         })
     }
 
-    /// Reads one effective repository configuration entry.
     pub fn config_get(&self, key: &str) -> Result<RepoConfigEntry> {
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
-            repo.config_get(key).map_err(repo_error)
-        })
+        self.with_repo(|r| r.config_get(key))
     }
 
-    /// Reads all effective repository configuration entries.
     pub fn config_list(&self) -> Result<Vec<RepoConfigEntry>> {
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
-            repo.config_list().map_err(repo_error)
-        })
+        self.with_repo(|r| r.config_list())
     }
 
-    /// Updates one repository configuration entry.
     pub fn config_set(&self, key: &str, value: &str) -> Result<RepoConfigEntry> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let result = repo.config_set(key, value).map_err(repo_error);
-            status_cache.invalidate();
-            result
-        })
+        self.with_repo_mutating(|r| r.config_set(key, value))
     }
 
-    /// Restores one repository configuration entry to its default.
     pub fn config_unset(&self, key: &str) -> Result<RepoConfigEntry> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let result = repo.config_unset(key).map_err(repo_error);
-            status_cache.invalidate();
-            result
-        })
+        self.with_repo_mutating(|r| r.config_unset(key))
     }
 
     /// Returns credential-free remote configuration without classifying the worktree.
@@ -1534,7 +1527,30 @@ impl RepositorySession {
     }
 
     pub fn add_all(&self) -> Result<Value> {
-        self.execute_json_mutating("json_add", Some("--all"))
+        self.execute_command_mutating(RepositoryCommand::add_all(), "add")
+    }
+
+    fn run_batch_paths_op(
+        &self,
+        materializes_worktree: bool,
+        op: impl FnOnce(
+            &mut RepositoryCommandService,
+        ) -> std::result::Result<Vec<(String, Value)>, ErrCtx>,
+    ) -> Result<BatchPathsResult> {
+        self.with_service_and_cache(|service, status_cache| {
+            let operation =
+                op(service)
+                    .map_err(repository_command_error)
+                    .map(|batch| BatchPathsResult {
+                        paths: batch
+                            .into_iter()
+                            .map(|(path, result)| BatchPathResult { path, result })
+                            .collect(),
+                        materializes_worktree,
+                    });
+            status_cache.mark_repository_changed();
+            operation
+        })
     }
 
     /// Stages a bounded path collection under one serialized session operation.
@@ -1543,73 +1559,8 @@ impl RepositorySession {
         if let Some(expected_head) = &options.expected_head {
             validate_revision(expected_head)?;
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            if let Some(expected_head) = &options.expected_head {
-                let actual = service
-                    .repository()
-                    .map_err(repository_command_error)?
-                    .head_target()
-                    .map_err(repo_error)?;
-                if actual.as_deref() != Some(expected_head) {
-                    return Err(invalid_argument(format!(
-                        "cannot stage because HEAD changed: expected {expected_head}, found {}",
-                        actual.as_deref().unwrap_or("unborn")
-                    )));
-                }
-            }
-            let operation = (|| {
-                let status = service.status().map_err(repository_command_error)?;
-                let unstaged = status
-                    .unstaged_changes
-                    .iter()
-                    .map(|change| change.path.as_str())
-                    .collect::<Vec<_>>();
-                let staged = status
-                    .staged_changes
-                    .iter()
-                    .flat_map(|change| {
-                        [
-                            change.path.as_str(),
-                            change.previous_path.as_deref().unwrap_or(""),
-                        ]
-                    })
-                    .collect::<Vec<_>>();
-                let mut results = Vec::with_capacity(paths.len());
-                for path in paths {
-                    graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-                    let directory_prefix = format!("{path}/");
-                    let has_unstaged = unstaged.iter().any(|candidate| {
-                        *candidate == path.as_str() || candidate.starts_with(&directory_prefix)
-                    });
-                    let is_already_staged = staged.iter().any(|candidate| {
-                        *candidate == path.as_str() || candidate.starts_with(&directory_prefix)
-                    });
-                    if !has_unstaged && is_already_staged {
-                        results.push(BatchPathResult {
-                            path,
-                            result: serde_json::json!({ "already_staged": true }),
-                        });
-                        continue;
-                    }
-                    let argument = if options.force {
-                        format!("--force -- {}", quote_pragma_path(Path::new(&path))?)
-                    } else {
-                        format!("-- {}", quote_pragma_path(Path::new(&path))?)
-                    };
-                    results.push(BatchPathResult {
-                        path,
-                        result: execute_json(service, "json_add", Some(&argument))?,
-                    });
-                }
-                Ok(BatchPathsResult {
-                    paths: results,
-                    materializes_worktree: false,
-                })
-            })();
-            status_cache.invalidate();
-            operation
+        self.run_batch_paths_op(false, |service| {
+            service.stage_paths_batch(&paths, options.expected_head.as_deref(), options.force)
         })
     }
 
@@ -1717,9 +1668,7 @@ impl RepositorySession {
         if let Some(expected_head) = &options.expected_head {
             validate_revision(expected_head)?;
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let repo = service.repository().map_err(repository_command_error)?;
             if let Some(expected_head) = &options.expected_head {
                 let actual = repo.head_target().map_err(repo_error)?;
@@ -1739,7 +1688,7 @@ impl RepositorySession {
                     materializes_worktree: false,
                 })
                 .map_err(repo_error);
-            status_cache.invalidate();
+            status_cache.mark_repository_changed();
             result
         })
     }
@@ -1750,9 +1699,7 @@ impl RepositorySession {
         if let Some(expected_head) = &options.expected_head {
             validate_revision(expected_head)?;
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let repo = service.repository().map_err(repository_command_error)?;
             if let Some(expected_head) = &options.expected_head {
                 let actual = repo.head_target().map_err(repo_error)?;
@@ -1791,10 +1738,13 @@ impl RepositorySession {
                 let mut results = Vec::with_capacity(paths.len());
                 for path in paths {
                     graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-                    let argument = format!("--cached -- {}", quote_pragma_path(Path::new(&path))?);
                     results.push(BatchPathResult {
+                        result: execute_json_command(
+                            service,
+                            RepositoryCommand::remove_cached(PathBuf::from(&path)),
+                            "rm",
+                        )?,
                         path,
-                        result: execute_json(service, "json_rm", Some(&argument))?,
                     });
                 }
                 Ok(BatchPathsResult {
@@ -1802,7 +1752,7 @@ impl RepositorySession {
                     materializes_worktree: false,
                 })
             })();
-            status_cache.invalidate();
+            status_cache.mark_repository_changed();
             operation
         })
     }
@@ -1811,30 +1761,18 @@ impl RepositorySession {
         if message.trim().is_empty() {
             return Err(invalid_argument("commit message must not be empty"));
         }
-        self.execute_json_mutating("json_commit", Some(message))
+        self.execute_command_mutating(RepositoryCommand::commit(message), "commit")
     }
 
     pub fn diff(&self, options: &DiffOptions) -> Result<Value> {
-        let argument = diff_argument(options)?;
-        self.execute_json("json_diff", argument.as_deref())
+        let command = build_diff_command(options)?;
+        self.execute_command(command, "diff")
     }
 
     /// Computes worktree diffs only for an explicit, bounded page of file paths.
     pub fn diff_paths(&self, options: &DiffPathsOptions) -> Result<DiffPathsResult> {
-        if options.paths.is_empty() {
-            return Err(invalid_argument("diff paths must not be empty"));
-        }
-        if options.paths.len() > MAX_DIFF_PATH_REQUEST_SIZE {
-            return Err(invalid_argument(format!(
-                "diff paths request exceeds {MAX_DIFF_PATH_REQUEST_SIZE} paths"
-            )));
-        }
-        if options.limit == 0 || options.limit > MAX_DIFF_PATH_PAGE_SIZE {
-            return Err(invalid_argument(format!(
-                "diff path limit must be between 1 and {MAX_DIFF_PATH_PAGE_SIZE}"
-            )));
-        }
-        diff_argument(&DiffOptions {
+        validate_diff_path_page(&options.paths, options.limit)?;
+        build_diff_command(&DiffOptions {
             rows: options.rows,
             root: options.root.clone(),
             from: options.from.clone(),
@@ -1843,45 +1781,38 @@ impl RepositorySession {
             table: options.table.clone(),
             ..DiffOptions::default()
         })?;
-
         let started = Instant::now();
-        let mut paths = options
-            .paths
-            .iter()
-            .map(|path| normalize_requested_path(path))
-            .collect::<Result<Vec<_>>>()?;
-        paths.sort();
-        paths.dedup();
-        if let Some(after) = &options.after {
-            paths.retain(|path| path > after);
-        }
-        let requested_paths = paths.len();
-        let has_more = paths.len() > options.limit;
-        paths.truncate(options.limit);
-
-        let mut results = Vec::with_capacity(paths.len());
-        for path in paths {
-            graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-            let diff = self.diff(&DiffOptions {
-                rows: options.rows,
-                root: options.root.clone(),
-                from: options.from.clone(),
-                to: options.to.clone(),
-                path: Some(PathBuf::from(&path)),
-                table: options.table.clone(),
-                ..DiffOptions::default()
-            })?;
-            results.push(PathDiffResult { path, diff });
-        }
+        let (paths, requested_paths, has_more) =
+            paginate_requested_paths(&options.paths, options.limit, options.after.as_deref())?;
+        let batch_options = RepositoryDiffOptions {
+            mode: options.rows.then_some(RepositoryDiffMode::Rows),
+            staged: false,
+            root: options.root.clone(),
+            from: options.from.clone(),
+            to: options.to.clone(),
+            path: None,
+            table: options.table.clone(),
+            row_limit: None,
+            row_after: None,
+        };
+        let batch = self.with_service(|service| {
+            service
+                .diff_paths_batch(&paths, &batch_options)
+                .map_err(repository_command_error)
+        })?;
+        let results: Vec<PathDiffResult> = batch
+            .into_iter()
+            .map(|(path, diff)| PathDiffResult { path, diff })
+            .collect();
         let changed_paths = results
             .iter()
-            .filter(|entry| value_changed_path_count(&entry.diff) > 0)
+            .filter(|e| value_changed_path_count(&e.diff) > 0)
             .count();
         let tables_scanned = results
             .iter()
-            .map(|entry| value_row_diff_tables_scanned(&entry.diff))
+            .map(|e| value_row_diff_tables_scanned(&e.diff))
             .sum();
-        let next_cursor = results.last().map(|entry| entry.path.clone());
+        let next_cursor = results.last().map(|e| e.path.clone());
         Ok(DiffPathsResult {
             telemetry: DiffTelemetry {
                 duration_us: elapsed_us(started),
@@ -1907,24 +1838,13 @@ impl RepositorySession {
     ) -> Result<SqliteDiffPathsResult> {
         validate_diff_path_page(&options.paths, options.limit)?;
         let started = Instant::now();
-        let mut paths = options
-            .paths
-            .iter()
-            .map(|path| normalize_requested_path(path))
-            .collect::<Result<Vec<_>>>()?;
-        paths.sort();
-        paths.dedup();
-        if let Some(after) = &options.after {
-            paths.retain(|path| path > after);
-        }
-        let requested_paths = paths.len();
-        let has_more = paths.len() > options.limit;
-        paths.truncate(options.limit);
+        let (paths, requested_paths, has_more) =
+            paginate_requested_paths(&options.paths, options.limit, options.after.as_deref())?;
         let mut results = Vec::with_capacity(paths.len());
         for path in paths {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-            let argument = sqlite_diff_argument(options, Path::new(&path))?;
-            let mut diff = self.execute_json("json_diff", Some(&argument))?;
+            let mut diff =
+                self.execute_command(build_sqlite_diff_command(options, &path)?, "diff")?;
             if options.staged_fallback
                 && !options.staged
                 && options.root.is_none()
@@ -1938,8 +1858,8 @@ impl RepositorySession {
                 if worktree_has_changes {
                     staged_options.response = SqliteDiffResponse::Summary;
                 }
-                let staged_argument = sqlite_diff_argument(&staged_options, Path::new(&path))?;
-                let staged_diff = self.execute_json("json_diff", Some(&staged_argument))?;
+                let staged_diff = self
+                    .execute_command(build_sqlite_diff_command(&staged_options, &path)?, "diff")?;
                 if worktree_has_changes {
                     overlay_staged_renames(&mut diff, &staged_diff);
                 } else {
@@ -1950,14 +1870,14 @@ impl RepositorySession {
         }
         let changed_paths = results
             .iter()
-            .filter(|entry| value_changed_path_count(&entry.diff) > 0)
+            .filter(|e| value_changed_path_count(&e.diff) > 0)
             .count();
         let telemetry = bounded_diff_telemetry(&results);
         let requested_table = match &options.response {
             SqliteDiffResponse::Summary => None,
             SqliteDiffResponse::Rows { table, .. } => Some(table.clone()),
         };
-        let next_cursor = results.last().map(|entry| entry.path.clone());
+        let next_cursor = results.last().map(|e| e.path.clone());
         Ok(SqliteDiffPathsResult {
             telemetry: SqliteDiffTelemetry {
                 duration_us: elapsed_us(started),
@@ -2002,13 +1922,13 @@ impl RepositorySession {
         if limit == 0 {
             return Err(invalid_argument("history limit must be greater than zero"));
         }
-        let mut argument = format!("--with-status --limit {limit}");
         if let Some(after) = after {
             validate_revision(after)?;
-            argument.push_str(" --after ");
-            argument.push_str(after);
         }
-        self.execute_json("json_log", Some(&argument))
+        self.execute_command(
+            RepositoryCommand::log(Some(limit), after.map(str::to_string)),
+            "log",
+        )
     }
 
     /// Exact-path history pinned to the initial HEAD, with bounded metadata I/O.
@@ -2122,9 +2042,7 @@ impl RepositorySession {
     pub fn is_ignored_paths(&self, options: &IgnoredPathsOptions) -> Result<IgnoredPathsResult> {
         let paths = normalize_ignore_query_paths(&options.paths)?;
         let started = Instant::now();
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let index_cache_hit = ensure_index_metadata(service, status_cache)?;
             let repo = service.repository().map_err(repository_command_error)?;
             let ignore_matcher_cache_hit = ensure_ignore_matcher(&repo, status_cache)?;
@@ -2324,21 +2242,21 @@ impl RepositorySession {
     }
 
     pub fn restore(&self, options: &RestoreOptions) -> Result<Value> {
-        let mut parts = Vec::new();
         if let Some(source) = &options.source {
             validate_revision(source)?;
-            parts.push(format!("--source {source}"));
         }
         if let Some(expected_head) = &options.expected_head {
             validate_revision(expected_head)?;
-            parts.push(format!("--expected-head {expected_head}"));
         }
-        if options.require_clean {
-            parts.push("--require-clean".to_string());
-        }
-        parts.push("--".to_string());
-        parts.push(quote_pragma_path(&options.path)?);
-        self.execute_json_mutating("json_restore", Some(&parts.join(" ")))
+        self.execute_command_mutating(
+            RepositoryCommand::restore(
+                options.source.clone(),
+                options.expected_head.clone(),
+                options.require_clean,
+                options.path.clone(),
+            ),
+            "restore",
+        )
     }
 
     /// Restores a bounded path collection under one serialized session operation.
@@ -2350,37 +2268,13 @@ impl RepositorySession {
         if let Some(expected_head) = &options.expected_head {
             validate_revision(expected_head)?;
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let operation = (|| {
-                let mut results = Vec::with_capacity(paths.len());
-                for path in paths {
-                    graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-                    let mut parts = Vec::new();
-                    if let Some(source) = &options.source {
-                        parts.push(format!("--source {source}"));
-                    }
-                    if let Some(expected_head) = &options.expected_head {
-                        parts.push(format!("--expected-head {expected_head}"));
-                    }
-                    if options.require_clean {
-                        parts.push("--require-clean".to_string());
-                    }
-                    parts.push("--".to_string());
-                    parts.push(quote_pragma_path(Path::new(&path))?);
-                    results.push(BatchPathResult {
-                        path,
-                        result: execute_json(service, "json_restore", Some(&parts.join(" ")))?,
-                    });
-                }
-                Ok(BatchPathsResult {
-                    paths: results,
-                    materializes_worktree: true,
-                })
-            })();
-            status_cache.invalidate();
-            operation
+        self.run_batch_paths_op(true, |service| {
+            service.restore_paths_batch(
+                &paths,
+                options.source.as_deref(),
+                options.expected_head.as_deref(),
+                options.require_clean,
+            )
         })
     }
 
@@ -2391,14 +2285,17 @@ impl RepositorySession {
         // The encrypted authority must be disconnected before credentials can
         // change. Reject before removing durable configuration, not afterward.
         self.clear_http_bearer_token(name)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let result = (|| {
-                let remotes = execute_json(service, "json_remotes", None)?;
+                let remotes =
+                    execute_json_command(service, RepositoryCommand::remotes(), "remotes")?;
                 let removed = remote_url(&remotes, name)?.is_some();
                 if removed {
-                    execute_json(service, "json_remote_remove", Some(name))?;
+                    execute_json_command(
+                        service,
+                        RepositoryCommand::remote_remove(name),
+                        "remote_remove",
+                    )?;
                 }
                 Ok(serde_json::json!({ "removed": removed }))
             })();
@@ -2415,17 +2312,19 @@ impl RepositorySession {
         }
 
         self.with_service(|service| {
-            let remotes = execute_json(service, "json_remotes", None)?;
+            let remotes = execute_json_command(service, RepositoryCommand::remotes(), "remotes")?;
             let existing_url = remote_url(&remotes, &options.name)?;
             match existing_url {
                 None => {
-                    let argument = format!("{} {}", options.name, options.url);
-                    execute_json(service, "json_remote_add", Some(&argument))?;
+                    let cmd = RepositoryCommand::remote_add_url(&options.name, &options.url)
+                        .map_err(repository_command_error)?;
+                    execute_json_command(service, cmd, "remote_add")?;
                 }
                 Some(existing) if existing == options.url => {}
                 Some(_) if options.overwrite => {
-                    let argument = format!("{} {}", options.name, options.url);
-                    execute_json(service, "json_remote_set_url", Some(&argument))?;
+                    let cmd = RepositoryCommand::remote_set_url(&options.name, &options.url)
+                        .map_err(repository_command_error)?;
+                    execute_json_command(service, cmd, "remote_set_url")?;
                 }
                 Some(_) => {
                     return Err(SdkError::new(
@@ -2440,38 +2339,32 @@ impl RepositorySession {
 
             if let Some(branch) = &options.upstream_branch {
                 validate_branch_name(branch)?;
-                let argument = format!("{branch} {}/{branch}", options.name);
-                execute_json(service, "json_branch_upstream", Some(&argument))?;
+                execute_json_command(
+                    service,
+                    RepositoryCommand::branch_upstream(Some(branch.clone()), &options.name, branch),
+                    "branch_upstream",
+                )?;
             }
-            execute_json(service, "json_remotes", None)
+            execute_json_command(service, RepositoryCommand::remotes(), "remotes")
         })
     }
 
-    /// Add an explicitly typed remote without URI profile inference or overwrite.
     pub fn add_remote_with_config(&self, name: &str, config: RemoteConfig) -> Result<Value> {
         validate_remote_name(name)?;
-        if let RemoteConfig::Http { url, .. } | RemoteConfig::EncryptedHttp { url, .. } = &config {
-            let uri = url.strip_prefix("http://").map_or_else(
-                || url.clone(),
-                |location| format!("graft+http://{location}"),
-            );
-            validate_sdk_remote_url(&uri)?;
-        }
-        self.with_service(|service| {
-            execute_json_command(
-                service,
-                RepositoryCommand::remote_add_with_config(name.to_owned(), config),
-                "remote_add",
-            )
-        })
+        validate_http_remote_config(&config)?;
+        self.execute_command(
+            RepositoryCommand::remote_add_with_config(name.to_owned(), config),
+            "remote_add",
+        )
     }
 
     pub fn push(&self, remote: Option<&str>, branch: Option<&str>) -> Result<Value> {
-        let argument = remote_branch_argument(remote, branch)?;
-        graft::remote::with_planned_uploads(|| self.execute_json("json_push", argument.as_deref()))
+        let (remote, branch) = validate_remote_branch(remote, branch)?;
+        graft::remote::with_planned_uploads(|| {
+            self.execute_command(RepositoryCommand::push(remote, branch), "push")
+        })
     }
 
-    /// Publish the source pinned by a trusted host's initialization journal.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn push_initialization_intent(
         &self,
@@ -2479,35 +2372,27 @@ impl RepositorySession {
         intent: &graft::e2ee::InitializationIntent,
     ) -> Result<Value> {
         graft::remote::with_planned_uploads(|| {
-            self.with_service(|service| {
-                let outcome = service
-                    .push_initialization_intent(remote, intent)
-                    .map_err(repository_command_error)?;
-                Ok(serde_json::json!(outcome))
+            self.with_service(|s| {
+                Ok(serde_json::json!(
+                    s.push_initialization_intent(remote, intent)
+                        .map_err(repository_command_error)?
+                ))
             })
         })
     }
 
-    /// Bind host initialization recovery to this exact persisted remote config.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn validate_initialization_remote_config(
         &self,
         remote: &str,
         config: &RemoteConfig,
     ) -> Result<()> {
-        self.with_service(|service| {
-            let repository = service.repository().map_err(repository_command_error)?;
-            if repository.config().map_err(repo_error)?.remotes.get(remote) != Some(config) {
-                return Err(SdkError::new(
-                    SdkErrorCode::Encrypted(EncryptedErrorCode::StaleObservation),
-                    "initialization remote binding changed",
-                ));
-            }
-            Ok(())
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
+            check_init_remote_binding(&repo, remote, config)
         })
     }
 
-    /// Recheck the exact remote config in the publication service boundary.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn push_initialization_intent_with_config(
         &self,
@@ -2516,25 +2401,17 @@ impl RepositorySession {
         intent: &graft::e2ee::InitializationIntent,
     ) -> Result<Value> {
         graft::remote::with_planned_uploads(|| {
-            self.with_service(|service| {
-                let repository = service.repository().map_err(repository_command_error)?;
-                if repository.config().map_err(repo_error)?.remotes.get(remote) != Some(config) {
-                    return Err(SdkError::new(
-                        SdkErrorCode::Encrypted(EncryptedErrorCode::StaleObservation),
-                        "initialization remote binding changed",
-                    ));
-                }
-                let outcome = service
-                    .push_initialization_intent(remote, intent)
-                    .map_err(repository_command_error)?;
-                Ok(serde_json::json!(outcome))
+            self.with_service(|s| {
+                let repo = s.repository().map_err(repository_command_error)?;
+                check_init_remote_binding(&repo, remote, config)?;
+                Ok(serde_json::json!(
+                    s.push_initialization_intent(remote, intent)
+                        .map_err(repository_command_error)?
+                ))
             })
         })
     }
 
-    /// Confirm the pinned initial publication without downloading payloads.
-    /// Call only after successful dependency-before-ref publication, including
-    /// recovery of an uncertain ref result. Does not attest independent recovery.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn confirm_initialization_with_config(
         &self,
@@ -2543,37 +2420,23 @@ impl RepositorySession {
         encrypted_config: &e2ee::EncryptedConfig,
         intent: &e2ee::InitializationIntent,
     ) -> Result<()> {
-        self.with_service(|service| {
-            let repository = service.repository().map_err(repository_command_error)?;
-            if repository.config().map_err(repo_error)?.remotes.get(remote) != Some(config) {
-                return Err(SdkError::new(
-                    SdkErrorCode::Encrypted(EncryptedErrorCode::StaleObservation),
-                    "initialization remote binding changed",
-                ));
-            }
-            repository
-                .confirm_initialization(remote, encrypted_config, intent)
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
+            check_init_remote_binding(&repo, remote, config)?;
+            repo.confirm_initialization(remote, encrypted_config, intent)
                 .map_err(repo_error)
         })
     }
 
-    /// Read-only private migration inventory. Does not hydrate or publish history.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn plan_migration_source(
         &self,
         selection: graft::repo::MigrationRefSelection,
         budget: graft::repo::MigrationPlanningBudget,
     ) -> Result<graft::repo::MigrationSourcePlan> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .plan_migration_source(selection, budget)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.plan_migration_source(selection, budget))
     }
 
-    /// Preflight exact target refs/HEAD without enrolling or contacting a remote.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn plan_migration_target_refs(
         &self,
@@ -2581,32 +2444,17 @@ impl RepositorySession {
         mappings: Vec<(String, String)>,
         head: graft::repo::Head,
     ) -> Result<graft::repo::MigrationTargetPlan> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .plan_migration_target_refs(source, mappings, head)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.plan_migration_target_refs(source, mappings, head))
     }
 
-    /// Revalidate the exact source bound to a target plan, without remote effects.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn validate_migration_target_plan(
         &self,
         plan: &graft::repo::MigrationTargetPlan,
     ) -> Result<()> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .validate_migration_target_plan(plan)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.validate_migration_target_plan(plan))
     }
 
-    /// Retain target mapping/HEAD and frozen source in a dedicated private directory.
-    /// Binding does not enroll a target or prove a fresh root/config.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn create_migration_target_journal(
         &self,
@@ -2614,55 +2462,41 @@ impl RepositorySession {
         binding: &e2ee::SessionBinding,
         plan: &graft::repo::MigrationTargetPlan,
     ) -> Result<()> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private target migration journal unavailable",
-            )
-        };
+        let he = e2ee_host_err("private target migration journal unavailable");
         self.validate_encrypted_host_directories(&[directory.to_path_buf()])
-            .map_err(host_error)?;
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
+            .map_err(he)?;
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
             let bytes = plan.encode_private().map_err(repo_error)?;
             repo.restore_migration_target_plan(&bytes)
                 .map_err(repo_error)?;
-            e2ee::FileMigrationTargetJournal::create(directory, binding, &bytes)
-                .map_err(host_error)?;
+            e2ee::FileMigrationTargetJournal::create(directory, binding, &bytes).map_err(he)?;
             repo.validate_migration_target_plan(plan)
                 .map_err(repo_error)
         })
     }
 
-    /// Reopen exact target intent; never adopt changed source refs or a new HEAD.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn restore_migration_target_journal(
         &self,
         directory: &Path,
         binding: &e2ee::SessionBinding,
     ) -> Result<graft::repo::MigrationTargetPlan> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private target migration journal unavailable",
-            )
-        };
+        let he = e2ee_host_err("private target migration journal unavailable");
         self.validate_encrypted_host_directories(&[directory.to_path_buf()])
-            .map_err(host_error)?;
-        self.with_service(|service| {
-            let journal =
-                e2ee::FileMigrationTargetJournal::open(directory, binding).map_err(host_error)?;
-            let bytes = journal.load(binding).map_err(host_error)?;
-            service
-                .repository()
+            .map_err(he)?;
+        self.with_service(|s| {
+            let bytes = e2ee::FileMigrationTargetJournal::open(directory, binding)
+                .map_err(he)?
+                .load(binding)
+                .map_err(he)?;
+            s.repository()
                 .map_err(repository_command_error)?
                 .restore_migration_target_plan(&bytes)
                 .map_err(repo_error)
         })
     }
 
-    /// Bind a retained target plan to the exact prepared initialization config.
-    /// This local preparation does not publish config or prove a fresh remote.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn create_migration_enrollment_journal(
         &self,
@@ -2671,45 +2505,38 @@ impl RepositorySession {
         secret: &e2ee::SecretSession,
         initialization: &dyn e2ee::InitializationJournal,
     ) -> Result<()> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private migration enrollment unavailable",
-            )
-        };
+        let he = e2ee_host_err("private migration enrollment unavailable");
         self.validate_encrypted_host_directories(&[
             directory.to_path_buf(),
             target_directory.to_path_buf(),
         ])
-        .map_err(host_error)?;
-        let operation = secret.begin_operation().map_err(host_error)?;
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
-            let initial = initialization.load(secret.binding()).map_err(host_error)?;
+        .map_err(he)?;
+        let operation = secret.begin_operation().map_err(he)?;
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
+            let initial = initialization.load(secret.binding()).map_err(he)?;
             if initial.stage != e2ee::InitializationStage::Prepared || initial.intent.is_some() {
-                return Err(host_error(e2ee::EncryptionError::StaleObservation));
+                return Err(he(e2ee::EncryptionError::StaleObservation));
             }
             let target = e2ee::FileMigrationTargetJournal::open(target_directory, secret.binding())
-                .map_err(host_error)?
+                .map_err(he)?
                 .load(secret.binding())
-                .map_err(host_error)?;
+                .map_err(he)?;
             let plan = repo
                 .restore_migration_target_plan(&target)
                 .map_err(repo_error)?;
             let record = e2ee::MigrationEnrollmentRecord::new(&operation, initial.config, target)
-                .map_err(host_error)?;
-            let bytes = record.encode_private().map_err(host_error)?;
-            operation.check_active().map_err(host_error)?;
+                .map_err(he)?;
+            let bytes = record.encode_private().map_err(he)?;
+            operation.check_active().map_err(he)?;
             e2ee::FileMigrationEnrollmentJournal::create(directory, secret.binding(), &bytes)
-                .map_err(host_error)?;
+                .map_err(he)?;
             repo.validate_migration_target_plan(&plan)
                 .map_err(repo_error)?;
-            operation.check_active().map_err(host_error)
+            operation.check_active().map_err(he)
         })
     }
 
-    /// Recover exact enrollment intent under an admitted root, without changing
-    /// config trust or reporting any remote publication stage as confirmed.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn restore_migration_enrollment_journal(
         &self,
@@ -2718,45 +2545,38 @@ impl RepositorySession {
         secret: &e2ee::SecretSession,
         initialization: &dyn e2ee::InitializationJournal,
     ) -> Result<graft::repo::MigrationTargetPlan> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private migration enrollment unavailable",
-            )
-        };
+        let he = e2ee_host_err("private migration enrollment unavailable");
         self.validate_encrypted_host_directories(&[
             directory.to_path_buf(),
             target_directory.to_path_buf(),
         ])
-        .map_err(host_error)?;
-        let operation = secret.begin_operation().map_err(host_error)?;
-        self.with_service(|service| {
-            let initial = initialization.load(secret.binding()).map_err(host_error)?;
+        .map_err(he)?;
+        let operation = secret.begin_operation().map_err(he)?;
+        self.with_service(|s| {
+            let initial = initialization.load(secret.binding()).map_err(he)?;
             let target = e2ee::FileMigrationTargetJournal::open(target_directory, secret.binding())
-                .map_err(host_error)?
+                .map_err(he)?
                 .load(secret.binding())
-                .map_err(host_error)?;
+                .map_err(he)?;
             let bytes = e2ee::FileMigrationEnrollmentJournal::open(directory, secret.binding())
-                .map_err(host_error)?
+                .map_err(he)?
                 .load(secret.binding())
-                .map_err(host_error)?;
+                .map_err(he)?;
             let record =
-                e2ee::MigrationEnrollmentRecord::restore(&operation, &bytes).map_err(host_error)?;
+                e2ee::MigrationEnrollmentRecord::restore(&operation, &bytes).map_err(he)?;
             record
                 .require_intent(&initial.config, &target)
-                .map_err(host_error)?;
-            let plan = service
+                .map_err(he)?;
+            let plan = s
                 .repository()
                 .map_err(repository_command_error)?
                 .restore_migration_target_plan(record.target_intent())
                 .map_err(repo_error)?;
-            operation.check_active().map_err(host_error)?;
+            operation.check_active().map_err(he)?;
             Ok(plan)
         })
     }
 
-    /// Guard online initialization with retained migration config/target/source.
-    /// Pass this journal to `EncryptedHttpClient` configuration publication or reconciliation.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn migration_initialization_journal(
         &self,
@@ -2765,19 +2585,14 @@ impl RepositorySession {
         secret: e2ee::SecretSession,
         initialization: std::sync::Arc<dyn e2ee::InitializationJournal>,
     ) -> Result<std::sync::Arc<e2ee::MigrationInitializationJournal>> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "migration initialization unavailable",
-            )
-        };
+        let he = e2ee_host_err("migration initialization unavailable");
         self.validate_encrypted_host_directories(&[
             directory.to_path_buf(),
             target_directory.to_path_buf(),
         ])
-        .map_err(host_error)?;
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
+        .map_err(he)?;
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
             e2ee::MigrationInitializationJournal::new(
                 repo,
                 directory,
@@ -2786,12 +2601,10 @@ impl RepositorySession {
                 initialization,
             )
             .map(std::sync::Arc::new)
-            .map_err(host_error)
+            .map_err(he)
         })
     }
 
-    /// Persist the exact frozen source in an existing owner-only host directory.
-    /// Target binding does not enroll a remote or prove that its root key is new.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn create_migration_source_journal(
         &self,
@@ -2799,86 +2612,63 @@ impl RepositorySession {
         binding: &e2ee::SessionBinding,
         plan: &graft::repo::MigrationSourcePlan,
     ) -> Result<()> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private migration journal unavailable",
-            )
-        };
+        let he = e2ee_host_err("private migration journal unavailable");
         self.validate_encrypted_host_directories(&[directory.to_path_buf()])
-            .map_err(host_error)?;
-        self.with_service(|service| {
-            let repo = service.repository().map_err(repository_command_error)?;
+            .map_err(he)?;
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
             repo.validate_migration_source_plan(plan)
                 .map_err(repo_error)?;
             let bytes = plan.encode_private().map_err(repo_error)?;
-            // Rehash the closure before allocating an immutable journal namespace.
             repo.restore_migration_source_plan(&bytes)
                 .map_err(repo_error)?;
-            e2ee::FileMigrationSourceJournal::create(directory, binding, &bytes)
-                .map_err(host_error)?;
+            e2ee::FileMigrationSourceJournal::create(directory, binding, &bytes).map_err(he)?;
             repo.validate_migration_source_plan(plan)
                 .map_err(repo_error)
         })
     }
 
-    /// Reopen retained source bytes; a changed HEAD or selected inventory fails closed.
     #[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
     pub fn restore_migration_source_journal(
         &self,
         directory: &Path,
         binding: &e2ee::SessionBinding,
     ) -> Result<graft::repo::MigrationSourcePlan> {
-        let host_error = |error: e2ee::EncryptionError| {
-            SdkError::new(
-                encrypted_errors::encryption_error_code(&error),
-                "private migration journal unavailable",
-            )
-        };
+        let he = e2ee_host_err("private migration journal unavailable");
         self.validate_encrypted_host_directories(&[directory.to_path_buf()])
-            .map_err(host_error)?;
-        self.with_service(|service| {
-            let journal =
-                e2ee::FileMigrationSourceJournal::open(directory, binding).map_err(host_error)?;
-            let bytes = journal.load(binding).map_err(host_error)?;
-            service
-                .repository()
+            .map_err(he)?;
+        self.with_service(|s| {
+            let bytes = e2ee::FileMigrationSourceJournal::open(directory, binding)
+                .map_err(he)?
+                .load(binding)
+                .map_err(he)?;
+            s.repository()
                 .map_err(repository_command_error)?
                 .restore_migration_source_plan(&bytes)
                 .map_err(repo_error)
         })
     }
 
-    /// Reject a changed source before the host advances its migration workflow.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn validate_migration_source_plan(
         &self,
         plan: &graft::repo::MigrationSourcePlan,
     ) -> Result<()> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .validate_migration_source_plan(plan)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.validate_migration_source_plan(plan))
     }
 
-    /// Verify the planned local storage and file dependencies without HTTP or checkout.
     #[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
     pub fn verify_migration_source_dependencies(
         &self,
         plan: &graft::repo::MigrationSourcePlan,
         budget: graft::repo::MigrationVerificationBudget,
     ) -> Result<graft::repo::MigrationDependencyVerification> {
-        self.with_service(|service| {
-            service
-                .verify_migration_source_dependencies(plan, budget)
+        self.with_service(|s| {
+            s.verify_migration_source_dependencies(plan, budget)
                 .map_err(repository_command_error)
         })
     }
 
-    /// Publish the frozen historical `SQLite` storage dependencies only.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_storage_dependencies(
         &self,
@@ -2887,14 +2677,12 @@ impl RepositorySession {
         budget: graft::repo::MigrationVerificationBudget,
         max_batch_pages: u64,
     ) -> Result<graft::repo::MigrationDependencyVerification> {
-        self.with_service(|service| {
-            service
-                .publish_migration_storage_dependencies(plan, remote, budget, max_batch_pages)
+        self.with_service(|s| {
+            s.publish_migration_storage_dependencies(plan, remote, budget, max_batch_pages)
                 .map_err(repository_command_error)
         })
     }
 
-    /// Publish the frozen storage, external files and repository objects only.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_dependencies(
         &self,
@@ -2902,14 +2690,12 @@ impl RepositorySession {
         remote: std::sync::Arc<graft::remote::Remote>,
         budget: graft::repo::MigrationPublicationBudget,
     ) -> Result<graft::repo::MigrationDependencyPublication> {
-        self.with_service(|service| {
-            service
-                .publish_migration_dependencies(plan, remote, budget)
+        self.with_service(|s| {
+            s.publish_migration_dependencies(plan, remote, budget)
                 .map_err(repository_command_error)
         })
     }
 
-    /// Publish one branch from the retained target mapping after dependency transfer.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_target_branch(
         &self,
@@ -2917,16 +2703,9 @@ impl RepositorySession {
         remote: std::sync::Arc<graft::remote::Remote>,
         target_ref: &str,
     ) -> Result<()> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .publish_migration_target_branch(plan, &remote, target_ref)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.publish_migration_target_branch(plan, &remote, target_ref))
     }
 
-    /// Publish a mapped tag with verified exact object bytes and durable recovery.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_target_tag(
         &self,
@@ -2934,57 +2713,37 @@ impl RepositorySession {
         remote: std::sync::Arc<graft::remote::Remote>,
         target_ref: &str,
     ) -> Result<()> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .publish_migration_target_tag(plan, &remote, target_ref)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.publish_migration_target_tag(plan, &remote, target_ref))
     }
 
-    /// Publish the retained target HEAD after verified dependency/ref publication.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_target_head(
         &self,
         plan: &graft::repo::MigrationTargetPlan,
         remote: std::sync::Arc<graft::remote::Remote>,
     ) -> Result<()> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .publish_migration_target_head(plan, &remote)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.publish_migration_target_head(plan, &remote))
     }
 
-    /// Publish all frozen mapped refs and then HEAD, with durable per-ref recovery.
     #[cfg(all(feature = "e2ee", any(unix, windows)))]
     pub fn publish_migration_target_refs(
         &self,
         plan: &graft::repo::MigrationTargetPlan,
         remote: std::sync::Arc<graft::remote::Remote>,
     ) -> Result<usize> {
-        self.with_service(|service| {
-            service
-                .repository()
-                .map_err(repository_command_error)?
-                .publish_migration_target_refs(plan, &remote)
-                .map_err(repo_error)
-        })
+        self.with_repo(|r| r.publish_migration_target_refs(plan, &remote))
     }
 
     pub fn fetch(&self, remote: Option<&str>, branch: Option<&str>) -> Result<Value> {
-        let argument = remote_branch_argument(remote, branch)?;
+        let (remote, branch) = validate_remote_branch(remote, branch)?;
         // Fetch updates objects and remote-tracking refs, not the local worktree. Preserve the
         // proven local classification and refresh only the repository projection on next status.
-        self.execute_json("json_fetch", argument.as_deref())
+        self.execute_command(RepositoryCommand::fetch(remote, branch), "fetch")
     }
 
     pub fn pull(&self, remote: Option<&str>, branch: Option<&str>) -> Result<Value> {
-        let argument = remote_branch_argument(remote, branch)?;
-        self.execute_json_mutating("json_pull", argument.as_deref())
+        let (remote, branch) = validate_remote_branch(remote, branch)?;
+        self.execute_command_mutating(RepositoryCommand::pull(remote, branch), "pull")
     }
 
     /// Fetch and hydrate a branch with one planned download budget. Does not
@@ -3115,9 +2874,7 @@ impl RepositorySession {
         if options.plan_token.trim().is_empty() {
             return Err(invalid_argument("merge plan token must not be empty"));
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let policy = service.merge_policy().map_err(repository_command_error)?;
             let repo = service.repository().map_err(repository_command_error)?;
             ensure_expected_head(&repo, options.expected_head.as_deref())?;
@@ -3160,9 +2917,7 @@ impl RepositorySession {
 
     /// Reconstructs the singleton merge state from durable refs and index stages.
     pub fn get_merge_status(&self) -> Result<MergeStatus> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let incremental = refresh_incremental_status(service, status_cache)?;
             merge_status_from_incremental(service, &incremental, status_cache)
         })
@@ -3171,35 +2926,31 @@ impl RepositorySession {
     /// Lists merge paths in stable path order without running `SQLite` row analysis.
     pub fn list_merge_paths(&self, options: &ListMergePathsOptions) -> Result<MergePathPage> {
         validate_page_limit(options.limit, MAX_MERGE_PATH_PAGE_SIZE, "merge path")?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let mut items = merge_paths_for_index(&index)
-                .into_iter()
-                .filter(|item| match options.filter {
-                    MergePathFilter::All => true,
-                    MergePathFilter::Unmerged => item.state == MergePathState::Unmerged,
-                    MergePathFilter::Resolved => item.state == MergePathState::Resolved,
-                })
-                .collect::<Vec<_>>();
-            let start = page_start_for_cursor(
-                &items,
-                options.after.as_deref(),
-                |item| item.path.clone(),
-                "merge path",
-            )?;
-            let has_more = items.len().saturating_sub(start) > options.limit;
-            items = items.into_iter().skip(start).take(options.limit).collect();
-            let next_cursor = has_more
-                .then(|| items.last().map(|item| item.path.clone()))
-                .flatten();
-            Ok(MergePathPage { state_token, items, next_cursor })
-        })
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |_service, _status_cache, _incremental, _repo, index, state_token| {
+                let mut items = merge_paths_for_index(&index)
+                    .into_iter()
+                    .filter(|item| match options.filter {
+                        MergePathFilter::All => true,
+                        MergePathFilter::Unmerged => item.state == MergePathState::Unmerged,
+                        MergePathFilter::Resolved => item.state == MergePathState::Resolved,
+                    })
+                    .collect::<Vec<_>>();
+                let start = page_start_for_cursor(
+                    &items,
+                    options.after.as_deref(),
+                    |item| item.path.clone(),
+                    "merge path",
+                )?;
+                let has_more = items.len().saturating_sub(start) > options.limit;
+                items = items.into_iter().skip(start).take(options.limit).collect();
+                let next_cursor = has_more
+                    .then(|| items.last().map(|item| item.path.clone()))
+                    .flatten();
+                Ok(MergePathPage { state_token, items, next_cursor })
+            },
+        )
     }
 
     /// Returns one bounded conflict page for a selected path.
@@ -3213,73 +2964,69 @@ impl RepositorySession {
             "merge conflict",
         )?;
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let conflicts = if let Some((token, conflicts)) = &status_cache.conflict_analysis
-                && token == &state_token
-            {
-                conflicts.clone()
-            } else {
-                let output =
-                    execute_json_command(service, RepositoryCommand::conflicts(), "conflicts")?;
-                let conflicts = output
-                    .get("conflicts")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        SdkError::new(
-                            SdkErrorCode::InvalidResponse,
-                            "conflicts response did not contain a conflict array",
-                        )
-                    })?
-                    .clone();
-                // Keep only one bounded analysis; every page still validates the
-                // repository and worktree before consulting this session cache.
-                status_cache.conflict_analysis = if serde_json::to_vec(&conflicts)
-                    .map_err(status_encode_error)?
-                    .len()
-                    <= 4 * 1024 * 1024
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |service, status_cache, _incremental, _repo, _index, state_token| {
+                let conflicts = if let Some((token, conflicts)) = &status_cache.conflict_analysis
+                    && token == &state_token
                 {
-                    Some((state_token.clone(), conflicts.clone()))
+                    conflicts.clone()
                 } else {
-                    None
+                    let output =
+                        execute_json_command(service, RepositoryCommand::conflicts(), "conflicts")?;
+                    let conflicts = output
+                        .get("conflicts")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            SdkError::new(
+                                SdkErrorCode::InvalidResponse,
+                                "conflicts response did not contain a conflict array",
+                            )
+                        })?
+                        .clone();
+                    // Keep only one bounded analysis; every page still validates the
+                    // repository and worktree before consulting this session cache.
+                    status_cache.conflict_analysis = if serde_json::to_vec(&conflicts)
+                        .map_err(status_encode_error)?
+                        .len()
+                        <= 4 * 1024 * 1024
+                    {
+                        Some((state_token.clone(), conflicts.clone()))
+                    } else {
+                        None
+                    };
+                    conflicts
                 };
-                conflicts
-            };
-            let mut items = conflicts
-                .iter()
-                .filter(|item| item.get("path").and_then(Value::as_str) == Some(path.as_str()))
-                .cloned()
-                .collect::<Vec<_>>();
-            if service
-                .merge_schema_normalized(Path::new(&path))
-                .map_err(repository_command_error)?
-            {
-                items.push(serde_json::json!({
-                    "id": format!("{path}:schema:normalized"), "path": path,
-                    "path_kind": "sqlite_database", "storage": "sqlite_snapshot",
-                    "kind": "schema", "reason": "schema_normalized", "status": "resolved"
-                }));
-            }
-            items.sort_by(|left, right| conflict_id(left).cmp(conflict_id(right)));
-            let start = page_start_for_cursor(
-                &items,
-                options.after.as_deref(),
-                |item| conflict_id(item).to_string(),
-                "merge conflict",
-            )?;
-            let has_more = items.len().saturating_sub(start) > options.limit;
-            items = items.into_iter().skip(start).take(options.limit).collect();
-            let next_cursor = has_more
-                .then(|| items.last().map(|item| conflict_id(item).to_string()))
-                .flatten();
-            Ok(MergeConflictPage { state_token, path, items, next_cursor })
-        })
+                let mut items = conflicts
+                    .iter()
+                    .filter(|item| item.get("path").and_then(Value::as_str) == Some(path.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if service
+                    .merge_schema_normalized(Path::new(&path))
+                    .map_err(repository_command_error)?
+                {
+                    items.push(serde_json::json!({
+                        "id": format!("{path}:schema:normalized"), "path": path,
+                        "path_kind": "sqlite_database", "storage": "sqlite_snapshot",
+                        "kind": "schema", "reason": "schema_normalized", "status": "resolved"
+                    }));
+                }
+                items.sort_by(|left, right| conflict_id(left).cmp(conflict_id(right)));
+                let start = page_start_for_cursor(
+                    &items,
+                    options.after.as_deref(),
+                    |item| conflict_id(item).to_string(),
+                    "merge conflict",
+                )?;
+                let has_more = items.len().saturating_sub(start) > options.limit;
+                items = items.into_iter().skip(start).take(options.limit).collect();
+                let next_cursor = has_more
+                    .then(|| items.last().map(|item| conflict_id(item).to_string()))
+                    .flatten();
+                Ok(MergeConflictPage { state_token, path, items, next_cursor })
+            },
+        )
     }
 
     /// Reads a bounded Base/Ours/Theirs revision or the current editable worktree result.
@@ -3290,46 +3037,47 @@ impl RepositorySession {
             )));
         }
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let (orig_head, merge_head, merge_base) =
-                active_merge_heads(&repo, &incremental, status_cache)?;
-            if options.version == MergeVersion::Result {
-                return read_worktree_merge_content(&repo, &path, options.max_bytes, state_token);
-            }
-            let (label, revision) = match options.version {
-                MergeVersion::Base => ("base", merge_base),
-                MergeVersion::Ours => ("ours", Some(orig_head)),
-                MergeVersion::Theirs => ("theirs", Some(merge_head)),
-                MergeVersion::Result => unreachable!("handled above"),
-            };
-            let Some(revision) = revision else {
-                return Ok(MergeContent {
-                    version: label.to_string(),
-                    revision: None,
-                    path,
-                    kind: None,
-                    storage: None,
-                    content: MergeContentState::Absent,
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |_service, status_cache, incremental, repo, _index, state_token| {
+                let (orig_head, merge_head, merge_base) =
+                    active_merge_heads(&repo, &incremental, status_cache)?;
+                if options.version == MergeVersion::Result {
+                    return read_worktree_merge_content(
+                        &repo,
+                        &path,
+                        options.max_bytes,
+                        state_token,
+                    );
+                }
+                let (label, revision) = match options.version {
+                    MergeVersion::Base => ("base", merge_base),
+                    MergeVersion::Ours => ("ours", Some(orig_head)),
+                    MergeVersion::Theirs => ("theirs", Some(merge_head)),
+                    MergeVersion::Result => unreachable!("handled above"),
+                };
+                let Some(revision) = revision else {
+                    return Ok(MergeContent {
+                        version: label.to_string(),
+                        revision: None,
+                        path,
+                        kind: None,
+                        storage: None,
+                        content: MergeContentState::Absent,
+                        state_token,
+                    });
+                };
+                let content = repo
+                    .read_path_content(&revision, &path, ByteUnit::new(options.max_bytes))
+                    .map_err(repo_error)?;
+                Ok(project_merge_content(
+                    label,
+                    Some(revision),
+                    content,
                     state_token,
-                });
-            };
-            let content = repo
-                .read_path_content(&revision, &path, ByteUnit::new(options.max_bytes))
-                .map_err(repo_error)?;
-            Ok(project_merge_content(
-                label,
-                Some(revision),
-                content,
-                state_token,
-            ))
-        })
+                ))
+            },
+        )
     }
 
     /// Exports an exact immutable merge input for an application's read-only interpretation.
@@ -3344,59 +3092,55 @@ impl RepositorySession {
                 "merge SQLite export output must be absolute",
             ));
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let parent = options
-                .output
-                .parent()
-                .ok_or_else(|| invalid_argument("export parent is required"))?;
-            let parent = fs::canonicalize(parent)
-                .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-            let name = options
-                .output
-                .file_name()
-                .ok_or_else(|| invalid_argument("export filename is required"))?;
-            let output = parent.join(name);
-            for protected in [repo.worktree(), repo.graft_dir()] {
-                let protected = fs::canonicalize(protected)
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |service, status_cache, incremental, repo, _index, state_token| {
+                let parent = options
+                    .output
+                    .parent()
+                    .ok_or_else(|| invalid_argument("export parent is required"))?;
+                let parent = fs::canonicalize(parent)
                     .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-                if output.starts_with(protected) {
-                    return Err(invalid_argument(
-                        "merge SQLite export must be outside the repository",
-                    ));
+                let name = options
+                    .output
+                    .file_name()
+                    .ok_or_else(|| invalid_argument("export filename is required"))?;
+                let output = parent.join(name);
+                for protected in [repo.worktree(), repo.graft_dir()] {
+                    let protected = fs::canonicalize(protected)
+                        .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
+                    if output.starts_with(protected) {
+                        return Err(invalid_argument(
+                            "merge SQLite export must be outside the repository",
+                        ));
+                    }
                 }
-            }
-            match fs::symlink_metadata(&output) {
-                Ok(_) => {
-                    return Err(invalid_argument(
-                        "merge SQLite export output already exists",
-                    ));
+                match fs::symlink_metadata(&output) {
+                    Ok(_) => {
+                        return Err(invalid_argument(
+                            "merge SQLite export output already exists",
+                        ));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(repository_command_error(ErrCtx::IoErr(error))),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(repository_command_error(ErrCtx::IoErr(error))),
-            }
-            let (ours, theirs, base) = active_merge_heads(&repo, &incremental, status_cache)?;
-            let revision = match options.version {
-                MergeSqliteVersion::Base => base,
-                MergeSqliteVersion::Ours => Some(ours),
-                MergeSqliteVersion::Theirs => Some(theirs),
-            };
-            graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-            let input = export_semantic_merge_input(
-                service,
-                &path,
-                options.version,
-                revision.as_deref(),
-                &output,
-            )?;
-            Ok(MergeSqliteExport { state_token, path, input })
-        })
+                let (ours, theirs, base) = active_merge_heads(&repo, &incremental, status_cache)?;
+                let revision = match options.version {
+                    MergeSqliteVersion::Base => base,
+                    MergeSqliteVersion::Ours => Some(ours),
+                    MergeSqliteVersion::Theirs => Some(theirs),
+                };
+                graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+                let input = export_semantic_merge_input(
+                    service,
+                    &path,
+                    options.version,
+                    revision.as_deref(),
+                    &output,
+                )?;
+                Ok(MergeSqliteExport { state_token, path, input })
+            },
+        )
     }
 
     /// Installs application-normalized inputs without selecting either side's records.
@@ -3405,18 +3149,17 @@ impl RepositorySession {
         options: &NormalizeMergeSqliteInputsOptions,
     ) -> Result<MergeOperationResult> {
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let normalized = service.normalize_merge_sqlite_inputs(Path::new(&path), [&options.base, &options.ours, &options.theirs]).map_err(repository_command_error)?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            Ok(MergeOperationResult {
-                output: serde_json::json!({"operation":"normalize_merge_sqlite_inputs", "path":normalized, "phase":"rows", "materialized":true}),
-                merge, worktree_paths: vec![normalized],
-            })
+        self.mutate_merge_state(&options.expected_state_token, |service| {
+            let normalized = service
+                .normalize_merge_sqlite_inputs(
+                    Path::new(&path),
+                    [&options.base, &options.ours, &options.theirs],
+                )
+                .map_err(repository_command_error)?;
+            Ok((
+                serde_json::json!({"operation":"normalize_merge_sqlite_inputs", "path":normalized, "phase":"rows", "materialized":true}),
+                vec![normalized],
+            ))
         })
     }
 
@@ -3431,61 +3174,57 @@ impl RepositorySession {
             ));
         }
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let (orig_head, merge_head, merge_base) =
-                active_merge_heads(&repo, &incremental, status_cache)?;
-            let revision_for = |version: MergeSqliteVersion| -> Result<String> {
-                match version {
-                    MergeSqliteVersion::Base => merge_base.clone().ok_or_else(|| {
-                        SdkError::new(
-                            SdkErrorCode::RepositoryCommand,
-                            "active merge has no common base for SQLite inspection",
-                        )
-                    }),
-                    MergeSqliteVersion::Ours => Ok(orig_head.clone()),
-                    MergeSqliteVersion::Theirs => Ok(merge_head.clone()),
-                }
-            };
-            let from_revision = revision_for(options.from)?;
-            let to_revision = revision_for(options.to)?;
-            graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-            let argument = sqlite_diff_argument(
-                &SqliteDiffPathsOptions {
-                    paths: vec![PathBuf::from(&path)],
-                    staged: false,
-                    staged_fallback: false,
-                    root: None,
-                    from: Some(from_revision.clone()),
-                    to: Some(to_revision.clone()),
-                    response: options.response.clone(),
-                    limit: 1,
-                    after: None,
-                },
-                Path::new(&path),
-            )?;
-            let diff = execute_json(service, "json_diff", Some(&argument))?;
-            graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-            Ok(MergeSqliteDiffResult {
-                state_token,
-                path,
-                from: MergeSqliteDiffEndpoint {
-                    version: options.from,
-                    revision: from_revision,
-                },
-                to: MergeSqliteDiffEndpoint {
-                    version: options.to,
-                    revision: to_revision,
-                },
-                diff,
-            })
-        })
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |service, status_cache, incremental, repo, _index, state_token| {
+                let (orig_head, merge_head, merge_base) =
+                    active_merge_heads(&repo, &incremental, status_cache)?;
+                let revision_for = |version: MergeSqliteVersion| -> Result<String> {
+                    match version {
+                        MergeSqliteVersion::Base => merge_base.clone().ok_or_else(|| {
+                            SdkError::new(
+                                SdkErrorCode::RepositoryCommand,
+                                "active merge has no common base for SQLite inspection",
+                            )
+                        }),
+                        MergeSqliteVersion::Ours => Ok(orig_head.clone()),
+                        MergeSqliteVersion::Theirs => Ok(merge_head.clone()),
+                    }
+                };
+                let from_revision = revision_for(options.from)?;
+                let to_revision = revision_for(options.to)?;
+                graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+                let command = build_sqlite_diff_command(
+                    &SqliteDiffPathsOptions {
+                        paths: vec![PathBuf::from(&path)],
+                        staged: false,
+                        staged_fallback: false,
+                        root: None,
+                        from: Some(from_revision.clone()),
+                        to: Some(to_revision.clone()),
+                        response: options.response.clone(),
+                        limit: 1,
+                        after: None,
+                    },
+                    &path,
+                )?;
+                let diff = execute_json_command(service, command, "diff")?;
+                graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+                Ok(MergeSqliteDiffResult {
+                    state_token,
+                    path,
+                    from: MergeSqliteDiffEndpoint {
+                        version: options.from,
+                        revision: from_revision,
+                    },
+                    to: MergeSqliteDiffEndpoint {
+                        version: options.to,
+                        revision: to_revision,
+                    },
+                    diff,
+                })
+            },
+        )
     }
 
     /// Selects stage 2 or stage 3 for one conflicted path and collapses it to stage 0.
@@ -3543,10 +3282,7 @@ impl RepositorySession {
             ));
         }
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let side = match options.result {
                 MergePathResult::Ours => ServiceResolveSide::Ours,
@@ -3561,11 +3297,13 @@ impl RepositorySession {
                     column: options.column.clone(),
                 })
                 .map_err(repository_command_error)?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            Ok(MergeOperationResult {
-                output: serde_json::json!({
+            let worktree = if resolved.materialized {
+                vec![resolved.path.clone()]
+            } else {
+                Vec::new()
+            };
+            Ok((
+                serde_json::json!({
                     "operation": "resolve_merge_cell",
                     "path": resolved.path,
                     "table": options.table,
@@ -3576,13 +3314,8 @@ impl RepositorySession {
                         MergePathResult::Theirs => "theirs",
                     },
                 }),
-                merge,
-                worktree_paths: if resolved.materialized {
-                    vec![resolved.path]
-                } else {
-                    Vec::new()
-                },
-            })
+                worktree,
+            ))
         })
     }
 
@@ -3592,19 +3325,13 @@ impl RepositorySession {
         options: &StageMergeSqliteResultOptions,
     ) -> Result<MergeOperationResult> {
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let staged_path = service
                 .stage_worktree_sqlite_result(Path::new(&path))
                 .map_err(repository_command_error)?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            Ok(MergeOperationResult {
-                output: serde_json::json!({
+            Ok((
+                serde_json::json!({
                     "operation": "stage_merge_sqlite_result",
                     "path": staged_path,
                     "resolution": "edited",
@@ -3612,9 +3339,8 @@ impl RepositorySession {
                     "foreign_key_check": "ok",
                     "materialized": false,
                 }),
-                merge,
-                worktree_paths: Vec::new(),
-            })
+                Vec::new(),
+            ))
         })
     }
 
@@ -3628,136 +3354,136 @@ impl RepositorySession {
         let managed_tables = validate_semantic_managed_tables(&options.managed_tables)?;
         let managed_table_set = managed_tables.iter().cloned().collect::<BTreeSet<_>>();
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let incremental =
-                require_merge_state_token(service, status_cache, &options.expected_state_token)?;
-            let repo = service.repository().map_err(repository_command_error)?;
-            let index = repo.read_index().map_err(repo_error)?;
-            let merge_path = merge_paths_for_index(&index)
-                .into_iter()
-                .find(|item| item.path == path)
-                .ok_or_else(|| {
-                    invalid_argument(format!("path `{path}` is not part of the active merge"))
-                })?;
-            if merge_path.state != MergePathState::Unmerged
-                || merge_path.kind != RepoTrackedPathKind::SqliteDatabase
-            {
-                return Err(invalid_argument(format!(
-                    "path `{path}` is not an unresolved SQLite merge path"
-                )));
-            }
-            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
-            let policy = service.merge_policy().map_err(repository_command_error)?;
-            let (orig_head, merge_head, merge_base) =
-                active_merge_heads(&repo, &incremental, status_cache)?;
-            let provider_token = semantic_merge_provider_token(
-                &options.provider,
-                &path,
-                &state_token,
-                &policy.token,
-                policy.version,
-                &orig_head,
-                &merge_head,
-                merge_base.as_deref(),
-                &managed_tables,
-            )?;
-            let workspace_path = semantic_merge_workspace_path(&repo, &provider_token)?;
-            let manifest_path = workspace_path.join("manifest.json");
-            if manifest_path.is_file() {
-                let manifest = read_semantic_merge_manifest(&manifest_path)?;
-                validate_semantic_merge_workspace_paths(&manifest, &workspace_path)?;
-                validate_semantic_merge_manifest(
-                    &manifest,
-                    &provider_token,
+        self.with_active_merge_state(
+            &options.expected_state_token,
+            |service, status_cache, incremental, repo, index, state_token| {
+                let merge_path = merge_paths_for_index(&index)
+                    .into_iter()
+                    .find(|item| item.path == path)
+                    .ok_or_else(|| {
+                        invalid_argument(format!("path `{path}` is not part of the active merge"))
+                    })?;
+                if merge_path.state != MergePathState::Unmerged
+                    || merge_path.kind != RepoTrackedPathKind::SqliteDatabase
+                {
+                    return Err(invalid_argument(format!(
+                        "path `{path}` is not an unresolved SQLite merge path"
+                    )));
+                }
+                let policy = service.merge_policy().map_err(repository_command_error)?;
+                let (orig_head, merge_head, merge_base) =
+                    active_merge_heads(&repo, &incremental, status_cache)?;
+                let provider_token = semantic_merge_provider_token(
                     &options.provider,
                     &path,
                     &state_token,
+                    &policy.token,
+                    policy.version,
+                    &orig_head,
+                    &merge_head,
+                    merge_base.as_deref(),
                     &managed_tables,
                 )?;
-                return Ok(manifest.workspace);
-            }
-            if workspace_path.exists() {
-                return Err(SdkError::new(
-                    SdkErrorCode::InvalidResponse,
-                    "semantic merge workspace exists without a valid manifest",
-                ));
-            }
-            fs::create_dir_all(&workspace_path)
-                .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-
-            let creation = (|| -> Result<SemanticMergeWorkspace> {
-                let mut inputs = Vec::with_capacity(3);
-                for (version, revision, file_name) in [
-                    (
-                        MergeSqliteVersion::Base,
-                        merge_base.as_deref(),
-                        "base.sqlite",
-                    ),
-                    (
-                        MergeSqliteVersion::Ours,
-                        Some(orig_head.as_str()),
-                        "ours.sqlite",
-                    ),
-                    (
-                        MergeSqliteVersion::Theirs,
-                        Some(merge_head.as_str()),
-                        "theirs.sqlite",
-                    ),
-                ] {
-                    inputs.push(export_semantic_merge_input(
-                        service,
+                let workspace_path = semantic_merge_workspace_path(&repo, &provider_token)?;
+                let manifest_path = workspace_path.join("manifest.json");
+                if manifest_path.is_file() {
+                    let manifest = read_semantic_merge_manifest(&manifest_path)?;
+                    validate_semantic_merge_workspace_paths(&manifest, &workspace_path)?;
+                    validate_semantic_merge_manifest(
+                        &manifest,
+                        &provider_token,
+                        &options.provider,
                         &path,
-                        version,
-                        revision,
-                        &workspace_path.join(file_name),
-                    )?);
+                        &state_token,
+                        &managed_tables,
+                    )?;
+                    return Ok(manifest.workspace);
                 }
-                let result_path = workspace_path.join("result.sqlite");
-                let seed = service
-                    .prepare_semantic_merge_seed(Path::new(&path), &result_path, &managed_table_set)
-                    .map_err(repository_command_error)?;
-                let workspace = SemanticMergeWorkspace {
-                    provider_token: provider_token.clone(),
-                    provider: options.provider.clone(),
-                    path: path.clone(),
-                    workspace_path: workspace_path.to_string_lossy().into_owned(),
-                    result_path: result_path.to_string_lossy().into_owned(),
-                    managed_tables: managed_tables.clone(),
-                    seed_applied_sql: seed.applied_sql,
-                    managed_conflicts: seed.managed_conflicts,
-                    prepared_at_unix_ms: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| invalid_argument("system clock is before the Unix epoch"))?
-                        .as_millis()
-                        .try_into()
-                        .map_err(|_| {
-                            invalid_argument("system clock exceeds the supported range")
-                        })?,
-                    state_token,
-                    policy_token: policy.token,
-                    policy_version: policy.version,
-                    orig_head,
-                    merge_head,
-                    merge_base,
-                    inputs,
-                    record: SemanticMergeProviderRecord::Pending,
-                };
-                write_semantic_merge_manifest(
-                    &manifest_path,
-                    &SemanticMergeWorkspaceManifest {
-                        version: SEMANTIC_MERGE_WORKSPACE_VERSION,
-                        workspace: workspace.clone(),
-                    },
-                )?;
-                Ok(workspace)
-            })();
-            if creation.is_err() {
-                let _ = fs::remove_dir_all(&workspace_path);
-            }
-            creation
-        })
+                if workspace_path.exists() {
+                    return Err(SdkError::new(
+                        SdkErrorCode::InvalidResponse,
+                        "semantic merge workspace exists without a valid manifest",
+                    ));
+                }
+                fs::create_dir_all(&workspace_path)
+                    .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
+
+                let creation = (|| -> Result<SemanticMergeWorkspace> {
+                    let mut inputs = Vec::with_capacity(3);
+                    for (version, revision, file_name) in [
+                        (
+                            MergeSqliteVersion::Base,
+                            merge_base.as_deref(),
+                            "base.sqlite",
+                        ),
+                        (
+                            MergeSqliteVersion::Ours,
+                            Some(orig_head.as_str()),
+                            "ours.sqlite",
+                        ),
+                        (
+                            MergeSqliteVersion::Theirs,
+                            Some(merge_head.as_str()),
+                            "theirs.sqlite",
+                        ),
+                    ] {
+                        inputs.push(export_semantic_merge_input(
+                            service,
+                            &path,
+                            version,
+                            revision,
+                            &workspace_path.join(file_name),
+                        )?);
+                    }
+                    let result_path = workspace_path.join("result.sqlite");
+                    let seed = service
+                        .prepare_semantic_merge_seed(
+                            Path::new(&path),
+                            &result_path,
+                            &managed_table_set,
+                        )
+                        .map_err(repository_command_error)?;
+                    let workspace = SemanticMergeWorkspace {
+                        provider_token: provider_token.clone(),
+                        provider: options.provider.clone(),
+                        path: path.clone(),
+                        workspace_path: workspace_path.to_string_lossy().into_owned(),
+                        result_path: result_path.to_string_lossy().into_owned(),
+                        managed_tables: managed_tables.clone(),
+                        seed_applied_sql: seed.applied_sql,
+                        managed_conflicts: seed.managed_conflicts,
+                        prepared_at_unix_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_err(|_| invalid_argument("system clock is before the Unix epoch"))?
+                            .as_millis()
+                            .try_into()
+                            .map_err(|_| {
+                                invalid_argument("system clock exceeds the supported range")
+                            })?,
+                        state_token,
+                        policy_token: policy.token,
+                        policy_version: policy.version,
+                        orig_head,
+                        merge_head,
+                        merge_base,
+                        inputs,
+                        record: SemanticMergeProviderRecord::Pending,
+                    };
+                    write_semantic_merge_manifest(
+                        &manifest_path,
+                        &SemanticMergeWorkspaceManifest {
+                            version: SEMANTIC_MERGE_WORKSPACE_VERSION,
+                            workspace: workspace.clone(),
+                        },
+                    )?;
+                    Ok(workspace)
+                })();
+                if creation.is_err() {
+                    let _ = fs::remove_dir_all(&workspace_path);
+                }
+                creation
+            },
+        )
     }
 
     /// Persists application-domain conflicts without resolving the underlying Graft path.
@@ -3765,17 +3491,11 @@ impl RepositorySession {
         &self,
         options: &RecordSemanticMergeConflictsOptions,
     ) -> Result<SemanticMergeWorkspace> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             require_merge_state_token(service, status_cache, &options.expected_state_token)?;
             let repo = service.repository().map_err(repository_command_error)?;
-            let workspace_path = semantic_merge_workspace_path(&repo, &options.provider_token)?;
-            let manifest_path = workspace_path.join("manifest.json");
-            let mut manifest = read_semantic_merge_manifest(&manifest_path)?;
-            validate_semantic_merge_workspace_paths(&manifest, &workspace_path)?;
-            validate_semantic_merge_record_state(
-                &manifest,
+            let (_, manifest_path, mut manifest) = load_semantic_merge_workspace(
+                &repo,
                 &options.provider_token,
                 &options.expected_state_token,
             )?;
@@ -3795,17 +3515,10 @@ impl RepositorySession {
         &self,
         options: &AcceptSemanticMergeResultOptions,
     ) -> Result<MergeOperationResult> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             let repo = service.repository().map_err(repository_command_error)?;
-            let workspace_path = semantic_merge_workspace_path(&repo, &options.provider_token)?;
-            let manifest_path = workspace_path.join("manifest.json");
-            let mut manifest = read_semantic_merge_manifest(&manifest_path)?;
-            validate_semantic_merge_workspace_paths(&manifest, &workspace_path)?;
-            validate_semantic_merge_record_state(
-                &manifest,
+            let (_, manifest_path, mut manifest) = load_semantic_merge_workspace(
+                &repo,
                 &options.provider_token,
                 &options.expected_state_token,
             )?;
@@ -3817,9 +3530,6 @@ impl RepositorySession {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let previous_record = manifest.workspace.record.clone();
             manifest.workspace.record = record;
-            // Persist the audit record first. A crash after this point remains
-            // retryable because the underlying conflict stages are still
-            // present until the materialization succeeds.
             write_semantic_merge_manifest(&manifest_path, &manifest)?;
             let staged_path = match service.stage_external_sqlite_result(
                 Path::new(&manifest.workspace.path),
@@ -3832,11 +3542,8 @@ impl RepositorySession {
                     return Err(repository_command_error(error));
                 }
             };
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            Ok(MergeOperationResult {
-                output: serde_json::json!({
+            Ok((
+                serde_json::json!({
                     "operation": "accept_semantic_merge_result",
                     "path": staged_path,
                     "provider": manifest.workspace.provider,
@@ -3846,9 +3553,8 @@ impl RepositorySession {
                     "foreign_key_check": "ok",
                     "materialized": true,
                 }),
-                merge,
-                worktree_paths: vec![staged_path],
-            })
+                vec![staged_path],
+            ))
         })
     }
 
@@ -3861,26 +3567,23 @@ impl RepositorySession {
             return Err(invalid_argument("merge table must not be empty"));
         }
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let side = match options.result {
                 MergePathResult::Ours => ServiceResolveSide::Ours,
                 MergePathResult::Theirs => ServiceResolveSide::Theirs,
             };
-            let command = RepositoryCommand::resolve_table(ServiceResolveTableOptions {
-                side,
-                path: PathBuf::from(&path),
-                table: options.table.clone(),
-            });
-            let output = execute_json_command(service, command, "resolve_merge_table")?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
+            let output = execute_json_command(
+                service,
+                RepositoryCommand::resolve_table(ServiceResolveTableOptions {
+                    side,
+                    path: PathBuf::from(&path),
+                    table: options.table.clone(),
+                }),
+                "resolve_merge_table",
+            )?;
             let worktree_paths = merge_worktree_paths_from_output(&output);
-            Ok(MergeOperationResult { output, merge, worktree_paths })
+            Ok((output, worktree_paths))
         })
     }
 
@@ -3890,21 +3593,15 @@ impl RepositorySession {
         options: &UnresolveMergePathOptions,
     ) -> Result<MergeOperationResult> {
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let output = execute_json_command(
                 service,
                 RepositoryCommand::unresolve(PathBuf::from(&path)),
                 "unresolve_merge_path",
             )?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
             let worktree_paths = merge_worktree_paths_from_output(&output);
-            Ok(MergeOperationResult { output, merge, worktree_paths })
+            Ok((output, worktree_paths))
         })
     }
 
@@ -3919,10 +3616,7 @@ impl RepositorySession {
             )));
         }
         let path = normalize_requested_path(&options.path)?;
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             let repo = service.repository().map_err(repository_command_error)?;
             ensure_text_merge_conflict(&repo, &path)?;
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
@@ -3936,19 +3630,15 @@ impl RepositorySession {
                 RepositoryCommand::record_merge_path_resolution(PathBuf::from(&path), "edited"),
                 "record_merge_path_resolution",
             )?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            Ok(MergeOperationResult {
-                output: serde_json::json!({
+            Ok((
+                serde_json::json!({
                     "operation": "write_and_stage_text_result",
                     "path": entry.path,
                     "resolution": "edited",
                     "materialized": true,
                 }),
-                merge,
-                worktree_paths: vec![entry.path],
-            })
+                vec![entry.path],
+            ))
         })
     }
 
@@ -3959,9 +3649,7 @@ impl RepositorySession {
                 "merge commit message must not be empty or contain NUL",
             ));
         }
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
+        self.with_service_and_cache(|service, status_cache| {
             let validated =
                 require_merge_state_token(service, status_cache, &options.expected_state_token)?;
             let semantic_workspaces = service
@@ -4000,10 +3688,7 @@ impl RepositorySession {
 
     /// Aborts the current merge only if the merge state still matches the caller's token.
     pub fn abort_merge(&self, options: &AbortMergeOptions) -> Result<MergeOperationResult> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, &options.expected_state_token)?;
+        self.mutate_merge_state(&options.expected_state_token, |service| {
             let semantic_workspaces = service
                 .repository()
                 .map_err(repository_command_error)?
@@ -4011,11 +3696,23 @@ impl RepositorySession {
                 .join(SEMANTIC_MERGE_WORKSPACE_DIRECTORY);
             let output =
                 execute_json_command(service, RepositoryCommand::merge_abort(), "merge_abort")?;
+            let worktree_paths = merge_worktree_paths_from_output(&output);
+            let _ = fs::remove_dir_all(semantic_workspaces);
+            Ok((output, worktree_paths))
+        })
+    }
+
+    fn mutate_merge_state(
+        &self,
+        expected_state_token: &str,
+        op: impl FnOnce(&mut RepositoryCommandService) -> Result<(Value, Vec<String>)>,
+    ) -> Result<MergeOperationResult> {
+        self.with_service_and_cache(|service, status_cache| {
+            require_merge_state_token(service, status_cache, expected_state_token)?;
+            let (output, worktree_paths) = op(service)?;
             status_cache.invalidate();
             let incremental = refresh_incremental_status(service, status_cache)?;
             let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
-            let worktree_paths = merge_worktree_paths_from_output(&output);
-            let _ = fs::remove_dir_all(semantic_workspaces);
             Ok(MergeOperationResult { output, merge, worktree_paths })
         })
     }
@@ -4027,10 +3724,7 @@ impl RepositorySession {
         result: MergePathResult,
         expected_state_token: &str,
     ) -> Result<MergeOperationResult> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            require_merge_state_token(service, status_cache, expected_state_token)?;
+        self.mutate_merge_state(expected_state_token, |service| {
             graft::repo::cancellation_checkpoint().map_err(repo_error)?;
             let side = match result {
                 MergePathResult::Ours => ServiceResolveSide::Ours,
@@ -4043,11 +3737,8 @@ impl RepositorySession {
             })
             .map_err(repository_command_error)?;
             let output = execute_json_command(service, command, "resolve_conflict")?;
-            status_cache.invalidate();
-            let incremental = refresh_incremental_status(service, status_cache)?;
-            let merge = merge_status_from_incremental(service, &incremental, status_cache)?;
             let worktree_paths = merge_worktree_paths_from_output(&output);
-            Ok(MergeOperationResult { output, merge, worktree_paths })
+            Ok((output, worktree_paths))
         })
     }
 
@@ -4061,14 +3752,12 @@ impl RepositorySession {
         if let Some(token) = bearer_token {
             self.set_http_bearer_token("origin", token)?;
         }
-        let argument = match branch {
-            Some(branch) => {
-                validate_branch_name(branch)?;
-                format!("{remote_url} {branch}")
-            }
-            None => remote_url.to_string(),
-        };
-        self.execute_json_mutating("json_clone", Some(&argument))
+        if let Some(branch) = branch {
+            validate_branch_name(branch)?;
+        }
+        let command = RepositoryCommand::clone_url(remote_url, branch.map(str::to_string))
+            .map_err(repository_command_error)?;
+        self.execute_command_mutating(command, "clone")
     }
 
     /// Clone using an explicit profile and the host credentials passed to this
@@ -4093,39 +3782,81 @@ impl RepositorySession {
         if let Some(branch) = branch {
             validate_branch_name(branch)?;
         }
-        if let RemoteConfig::Http { url, .. } | RemoteConfig::EncryptedHttp { url, .. } = &config {
-            let uri = url.strip_prefix("http://").map_or_else(
-                || url.clone(),
-                |location| format!("graft+http://{location}"),
-            );
-            validate_sdk_remote_url(&uri)?;
-        }
+        validate_http_remote_config(&config)?;
+        self.execute_command_mutating(
+            RepositoryCommand::clone_with_named_config(
+                remote_name.into(),
+                config,
+                branch.map(str::to_owned),
+            ),
+            "clone",
+        )
+    }
+
+    fn with_service_and_cache<T>(
+        &self,
+        op: impl FnOnce(&mut RepositoryCommandService, &mut IncrementalStatusCache) -> Result<T>,
+    ) -> Result<T> {
         self.with_state(|state| {
-            let service = state.service.as_mut().ok_or_else(session_closed_error)?;
-            let result = execute_json_command(
-                service,
-                RepositoryCommand::clone_with_named_config(
-                    remote_name.into(),
-                    config,
-                    branch.map(str::to_owned),
-                ),
-                "clone",
-            );
-            state.status_cache.invalidate();
+            let SessionState { service, status_cache } = state;
+            let service = service.as_mut().ok_or_else(session_closed_error)?;
+            op(service, status_cache)
+        })
+    }
+
+    fn with_active_merge_state<T>(
+        &self,
+        expected_state_token: &str,
+        op: impl FnOnce(
+            &mut RepositoryCommandService,
+            &mut IncrementalStatusCache,
+            IncrementalStatusResult,
+            Repository,
+            graft::repo::index::Index,
+            String,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.with_service_and_cache(|service, status_cache| {
+            let incremental =
+                require_merge_state_token(service, status_cache, expected_state_token)?;
+            let repo = service.repository().map_err(repository_command_error)?;
+            let index = repo.read_index().map_err(repo_error)?;
+            let state_token = durable_merge_state_token(&repo, &incremental.status, &index)?;
+            op(service, status_cache, incremental, repo, index, state_token)
+        })
+    }
+
+    fn execute_command(&self, command: RepositoryCommand, operation: &str) -> Result<Value> {
+        self.with_service(|service| execute_json_command(service, command, operation))
+    }
+
+    fn execute_command_mutating(
+        &self,
+        command: RepositoryCommand,
+        operation: &str,
+    ) -> Result<Value> {
+        self.with_service_and_cache(|service, status_cache| {
+            let result = execute_json_command(service, command, operation);
+            status_cache.mark_repository_changed();
             result
         })
     }
 
-    fn execute_json(&self, name: &str, argument: Option<&str>) -> Result<Value> {
-        self.with_service(|service| execute_json(service, name, argument))
+    fn with_repo<T>(&self, op: impl FnOnce(&Repository) -> graft::repo::Result<T>) -> Result<T> {
+        self.with_service(|s| {
+            let repo = s.repository().map_err(repository_command_error)?;
+            op(&repo).map_err(repo_error)
+        })
     }
 
-    fn execute_json_mutating(&self, name: &str, argument: Option<&str>) -> Result<Value> {
-        self.with_state(|state| {
-            let SessionState { service, status_cache } = state;
-            let service = service.as_mut().ok_or_else(session_closed_error)?;
-            let result = execute_json(service, name, argument);
-            status_cache.invalidate();
+    fn with_repo_mutating<T>(
+        &self,
+        op: impl FnOnce(&Repository) -> graft::repo::Result<T>,
+    ) -> Result<T> {
+        self.with_service_and_cache(|service, status_cache| {
+            let repo = service.repository().map_err(repository_command_error)?;
+            let result = op(&repo).map_err(repo_error);
+            status_cache.mark_repository_changed();
             result
         })
     }
@@ -4269,6 +4000,7 @@ fn seed_validated_merge_completion_status_cache(
     cache.files = repo.index_files().map_err(repo_error)?;
     cache.artifacts = repo.index_artifacts().map_err(repo_error)?;
     cache.index_metadata_initialized = true;
+    cache.repository_dirty = false;
     cache.initialized = true;
     cache.generation = cache.generation.saturating_add(1).max(1);
     cache.status = Some(status);
@@ -4285,7 +4017,15 @@ fn refresh_incremental_status_once(
     let started = Instant::now();
     let repo = service.repository().map_err(repository_command_error)?;
     let head_target = repo.head_target().map_err(repo_error)?;
-    let index = repo.read_index().map_err(repo_error)?;
+    let index_path = repo.graft_dir().join("index");
+    let current_index_fp = fingerprint_path(&index_path)?;
+    let (index, index_unchanged_fast) = if cache.index_metadata_initialized
+        && cache.index_file_fingerprint.as_ref() == Some(&current_index_fp)
+    {
+        (cache.index.clone(), true)
+    } else {
+        (repo.read_index().map_err(repo_error)?, false)
+    };
     if index.has_conflicts() {
         return refresh_conflicted_incremental_status(service, cache, started, head_target, index);
     }
@@ -4301,23 +4041,29 @@ fn refresh_incremental_status_once(
             }
         }
     };
-    let index_changed = !cache.index_metadata_initialized || cache.index != index;
+    let index_changed =
+        !index_unchanged_fast && (!cache.index_metadata_initialized || cache.index != index);
     if index_changed {
         cache.tracked_ignored_paths = None;
     }
-    let tree_cache_hit = cache.initialized && cache.head_target == head_target;
-    let same_repository_state = cache.initialized && tree_cache_hit && cache.index == index;
+    let tree_cache_hit =
+        cache.initialized && !cache.repository_dirty && cache.head_target == head_target;
+    let same_repository_state = cache.initialized
+        && !cache.repository_dirty
+        && tree_cache_hit
+        && (index_unchanged_fast || cache.index == index);
 
-    if same_repository_state {
-        let (tracked, untracked) = if persistent_snapshot_hit {
-            stable_worktree_fingerprints(&repo, &cache.files, &cache.artifacts)?
-        } else {
-            worktree_fingerprints(&repo, &cache.files, &cache.artifacts)?
-        };
-        let metadata_cache_hits = matching_fingerprint_count(&cache.tracked_fingerprints, &tracked)
-            + matching_fingerprint_count(&cache.untracked_fingerprints, &untracked);
-        let paths_examined = tracked.len() + untracked.len();
-        if tracked == cache.tracked_fingerprints && untracked == cache.untracked_fingerprints {
+    let mut precomputed_before = None;
+
+    if cache.initialized
+        && cache
+            .status
+            .as_ref()
+            .is_some_and(|s| !s.has_conflicts && s.merge_head.is_none())
+    {
+        if persistent_snapshot_hit && same_repository_state {
+            let paths_examined =
+                cache.tracked_fingerprints.len() + cache.untracked_fingerprints.len();
             let previous_status = cache
                 .status
                 .clone()
@@ -4331,11 +4077,232 @@ fn refresh_incremental_status_once(
                 cache.status = Some(status.clone());
             }
             let persistent_snapshot_saved = if projection_changed {
-                match persist_status_snapshot(&repo, cache) {
-                    Ok(saved) => saved,
-                    Err(error) if error.code() == SdkErrorCode::Cancelled => return Err(error),
-                    Err(_) => false,
+                persist_status_snapshot_best_effort(&repo, cache)?
+            } else {
+                false
+            };
+            return Ok(incremental_status_result(
+                cache,
+                status,
+                started,
+                StatusTelemetry {
+                    duration_us: 0,
+                    paths_examined,
+                    metadata_cache_hits: paths_examined,
+                    metadata_cache_misses: 0,
+                    tree_cache_hit,
+                    status_cache_hit: true,
+                    persistent_snapshot_hit,
+                    persistent_snapshot_saved,
+                    stability_retries: 0,
+                },
+            ));
+        }
+        if same_repository_state
+            && !cache
+                .tracked_fingerprints
+                .values()
+                .any(|fp| fp.main.is_none())
+        {
+            match scan_worktree_against_cache(&repo, cache)? {
+                CacheWorktreeScan::Clean { paths_examined } => {
+                    let previous_status = cache
+                        .status
+                        .clone()
+                        .expect("initialized status cache contains a status");
+                    let mut status = previous_status.clone();
+                    repo.refresh_status_repository_projection(&mut status)
+                        .map_err(repo_error)?;
+                    let projection_changed = status_changed(Some(&previous_status), &status)?;
+                    if projection_changed {
+                        cache.generation = cache.generation.saturating_add(1).max(1);
+                        cache.status = Some(status.clone());
+                    }
+                    let persistent_snapshot_saved = if projection_changed {
+                        persist_status_snapshot_best_effort(&repo, cache)?
+                    } else {
+                        false
+                    };
+                    return Ok(incremental_status_result(
+                        cache,
+                        status,
+                        started,
+                        StatusTelemetry {
+                            duration_us: 0,
+                            paths_examined,
+                            metadata_cache_hits: paths_examined,
+                            metadata_cache_misses: 0,
+                            tree_cache_hit,
+                            status_cache_hit: true,
+                            persistent_snapshot_hit,
+                            persistent_snapshot_saved,
+                            stability_retries: 0,
+                        },
+                    ));
                 }
+                CacheWorktreeScan::DirtyArtifacts { paths_examined, matched_count, changed }
+                    if changed.len() <= 2_000
+                        && changed.iter().all(|(k, _)| {
+                            !cache.files.contains_key(k)
+                                && !k.ends_with(".gitignore")
+                                && !k.ends_with(".graftignore")
+                        })
+                        && repo.dirty_paths().map_err(repo_error)?.is_empty() =>
+                {
+                    let previous_status = cache
+                        .status
+                        .as_ref()
+                        .expect("initialized status cache contains a status");
+                    let mut status = previous_status.clone();
+                    let mut unstaged_map: BTreeMap<String, graft::repo::RepoWorktreeChange> =
+                        status
+                            .unstaged_changes
+                            .into_iter()
+                            .map(|c| (c.path.clone(), c))
+                            .collect();
+                    for (key, _) in &changed {
+                        graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+                        let Some(expected) = cache.artifacts.get(key) else {
+                            unstaged_map.remove(key);
+                            continue;
+                        };
+                        let phys = repo.worktree().join(key);
+                        let storage = if expected.is_large() {
+                            graft::repo::RepoPathStorage::External
+                        } else {
+                            graft::repo::RepoPathStorage::Inline
+                        };
+                        let new_change = match fs::symlink_metadata(&phys) {
+                            Ok(m) if !m.file_type().is_file() => {
+                                Some(graft::repo::RepoWorktreeChangeKind::Deleted)
+                            }
+                            Ok(_) => match repo
+                                .artifact_path_matches_state(&phys, expected)
+                                .map_err(repo_error)?
+                            {
+                                Some(true) => None,
+                                Some(false) => Some(graft::repo::RepoWorktreeChangeKind::Modified),
+                                None => Some(graft::repo::RepoWorktreeChangeKind::Deleted),
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                Some(graft::repo::RepoWorktreeChangeKind::Deleted)
+                            }
+                            Err(e) => return Err(repo_error(e.into())),
+                        };
+                        if let Some(change) = new_change {
+                            unstaged_map.insert(
+                                key.clone(),
+                                graft::repo::RepoWorktreeChange {
+                                    path: key.clone(),
+                                    change,
+                                    kind: expected.kind(),
+                                    storage,
+                                },
+                            );
+                        } else {
+                            unstaged_map.remove(key);
+                        }
+                    }
+                    let after_head = repo.head_target().map_err(repo_error)?;
+                    let after_index_fp = fingerprint_path(&index_path)?;
+                    if after_head != head_target || after_index_fp != current_index_fp {
+                        return Err(repository_stale_error(
+                            "repository refs or index changed while status was being collected",
+                        ));
+                    }
+                    for (key, new_fp) in &changed {
+                        let rechecked = tracked_fingerprint(repo.worktree().join(key), false)?;
+                        if rechecked.main.as_ref() != Some(new_fp) {
+                            return Err(repository_stale_error(
+                                "worktree changed while status was being collected",
+                            ));
+                        }
+                    }
+                    status.unstaged_changes = unstaged_map.into_values().collect();
+                    status.unstaged = status
+                        .unstaged_changes
+                        .iter()
+                        .map(|c| c.path.clone())
+                        .collect();
+                    repo.refresh_status_repository_projection(&mut status)
+                        .map_err(repo_error)?;
+                    cache.conflict_analysis = None;
+                    let changed_flag = status_changed(Some(previous_status), &status)?;
+                    if changed_flag {
+                        cache.generation = cache.generation.saturating_add(1).max(1);
+                    }
+                    let miss_count = changed.len();
+                    for (key, new_fp) in changed {
+                        cache.tracked_fingerprints.insert(
+                            key,
+                            TrackedFingerprint {
+                                main: Some(new_fp),
+                                wal: None,
+                                shm: None,
+                                journal: None,
+                            },
+                        );
+                    }
+                    cache.head_target = head_target;
+                    cache.index = index;
+                    cache.index_file_fingerprint = Some(current_index_fp);
+                    cache.index_metadata_initialized = true;
+                    cache.repository_dirty = false;
+                    cache.status = Some(status.clone());
+                    let persistent_snapshot_saved =
+                        persist_status_snapshot_best_effort(&repo, cache)?;
+                    return Ok(incremental_status_result(
+                        cache,
+                        status,
+                        started,
+                        StatusTelemetry {
+                            duration_us: 0,
+                            paths_examined,
+                            metadata_cache_hits: matched_count,
+                            metadata_cache_misses: miss_count,
+                            tree_cache_hit,
+                            status_cache_hit: false,
+                            persistent_snapshot_hit: false,
+                            persistent_snapshot_saved,
+                            stability_retries: 0,
+                        },
+                    ));
+                }
+                CacheWorktreeScan::DirtyArtifacts { .. } | CacheWorktreeScan::Fallback => {}
+            }
+        }
+        let (candidate_files, candidate_artifacts) = if same_repository_state {
+            (None, None)
+        } else {
+            (
+                Some(repo.index_files().map_err(repo_error)?),
+                Some(repo.index_artifacts().map_err(repo_error)?),
+            )
+        };
+        let files_ref = candidate_files.as_ref().unwrap_or(&cache.files);
+        let artifacts_ref = candidate_artifacts.as_ref().unwrap_or(&cache.artifacts);
+        let (tracked, untracked) = worktree_fingerprints(&repo, files_ref, artifacts_ref)?;
+        let metadata_cache_hits = matching_fingerprint_count(&cache.tracked_fingerprints, &tracked)
+            + matching_fingerprint_count(&cache.untracked_fingerprints, &untracked);
+        let paths_examined = tracked.len() + untracked.len();
+        if same_repository_state
+            && tracked == cache.tracked_fingerprints
+            && untracked == cache.untracked_fingerprints
+        {
+            let previous_status = cache
+                .status
+                .clone()
+                .expect("initialized status cache contains a status");
+            let mut status = previous_status.clone();
+            repo.refresh_status_repository_projection(&mut status)
+                .map_err(repo_error)?;
+            let projection_changed = status_changed(Some(&previous_status), &status)?;
+            if projection_changed {
+                cache.generation = cache.generation.saturating_add(1).max(1);
+                cache.status = Some(status.clone());
+            }
+            let persistent_snapshot_saved = if projection_changed {
+                persist_status_snapshot_best_effort(&repo, cache)?
             } else {
                 false
             };
@@ -4356,16 +4323,195 @@ fn refresh_incremental_status_once(
                 },
             ));
         }
+
+        // Fast incremental dirty-artifact path: when only a bounded subset of tracked
+        // non-SQLite artifact paths changed in worktree and/or index (and no untracked,
+        // SQLite, or ignore changes), re-classify only those changed paths instead of
+        // rescanning the entire worktree.
+        if untracked == cache.untracked_fingerprints
+            && (same_repository_state || *files_ref == cache.files)
+            && let Some(previous_status) = cache.status.as_ref()
+            && repo.dirty_paths().map_err(repo_error)?.is_empty()
+        {
+            let mut changed_keys = std::collections::BTreeSet::new();
+            for (k, v) in &tracked {
+                if cache.tracked_fingerprints.get(k) != Some(v) {
+                    changed_keys.insert(k.clone());
+                }
+            }
+            if !same_repository_state {
+                for (k, v) in artifacts_ref {
+                    if cache.artifacts.get(k) != Some(v) {
+                        changed_keys.insert(k.clone());
+                    }
+                }
+                for k in cache.artifacts.keys() {
+                    if !artifacts_ref.contains_key(k) {
+                        changed_keys.insert(k.clone());
+                    }
+                }
+            }
+            let eligible = changed_keys.len() <= 2_000
+                && changed_keys.iter().all(|k| {
+                    !files_ref.contains_key(k)
+                        && !cache.files.contains_key(k)
+                        && !k.ends_with(".gitignore")
+                        && !k.ends_with(".graftignore")
+                });
+            if eligible {
+                let mut status = previous_status.clone();
+                let mut unstaged_map: BTreeMap<String, graft::repo::RepoWorktreeChange> = status
+                    .unstaged_changes
+                    .into_iter()
+                    .map(|c| (c.path.clone(), c))
+                    .collect();
+                for key in &changed_keys {
+                    graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+                    let Some(expected) = artifacts_ref.get(key) else {
+                        unstaged_map.remove(key);
+                        continue;
+                    };
+                    let phys = repo.worktree().join(key);
+                    let storage = if expected.is_large() {
+                        graft::repo::RepoPathStorage::External
+                    } else {
+                        graft::repo::RepoPathStorage::Inline
+                    };
+                    let new_change = match fs::symlink_metadata(&phys) {
+                        Ok(m) if !m.file_type().is_file() => {
+                            Some(graft::repo::RepoWorktreeChangeKind::Deleted)
+                        }
+                        Ok(_) => match repo
+                            .artifact_path_matches_state(&phys, expected)
+                            .map_err(repo_error)?
+                        {
+                            Some(true) => None,
+                            Some(false) => Some(graft::repo::RepoWorktreeChangeKind::Modified),
+                            None => Some(graft::repo::RepoWorktreeChangeKind::Deleted),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some(graft::repo::RepoWorktreeChangeKind::Deleted)
+                        }
+                        Err(e) => return Err(repo_error(e.into())),
+                    };
+                    if let Some(change) = new_change {
+                        unstaged_map.insert(
+                            key.clone(),
+                            graft::repo::RepoWorktreeChange {
+                                path: key.clone(),
+                                change,
+                                kind: expected.kind(),
+                                storage,
+                            },
+                        );
+                    } else {
+                        unstaged_map.remove(key);
+                    }
+                }
+                if !same_repository_state {
+                    let (staged, staged_changes) = repo
+                        .staged_status_for_index(&index, files_ref, artifacts_ref)
+                        .map_err(repo_error)?;
+                    status.staged = staged;
+                    status.staged_changes = staged_changes;
+                }
+                let after_head = repo.head_target().map_err(repo_error)?;
+                let after_index_fp = fingerprint_path(&index_path)?;
+                if after_head != head_target || after_index_fp != current_index_fp {
+                    return Err(repository_stale_error(
+                        "repository refs or index changed while status was being collected",
+                    ));
+                }
+                for key in &changed_keys {
+                    if !artifacts_ref.contains_key(key) {
+                        continue;
+                    }
+                    let rechecked = tracked_fingerprint(repo.worktree().join(key), false)?;
+                    let expected_fp = tracked.get(key);
+                    let matched = expected_fp.is_some_and(|before| {
+                        before.main == rechecked.main
+                            && before.wal == rechecked.wal
+                            && before.journal == rechecked.journal
+                    });
+                    if !matched {
+                        return Err(repository_stale_error(
+                            "worktree changed while status was being collected",
+                        ));
+                    }
+                }
+                status.unstaged_changes = unstaged_map.into_values().collect();
+                status.unstaged = status
+                    .unstaged_changes
+                    .iter()
+                    .map(|c| c.path.clone())
+                    .collect();
+                repo.refresh_status_repository_projection(&mut status)
+                    .map_err(repo_error)?;
+                cache.conflict_analysis = None;
+                let changed_flag = status_changed(Some(previous_status), &status)?;
+                if changed_flag {
+                    cache.generation = cache.generation.saturating_add(1).max(1);
+                }
+                if let Some(new_files) = candidate_files {
+                    cache.files = new_files;
+                }
+                if let Some(new_artifacts) = candidate_artifacts {
+                    cache.artifacts = new_artifacts;
+                }
+                cache.tracked_fingerprints = tracked;
+                cache.untracked_fingerprints = untracked;
+                cache.head_target = head_target;
+                cache.index = index;
+                cache.index_file_fingerprint = Some(current_index_fp);
+                cache.index_metadata_initialized = true;
+                cache.repository_dirty = false;
+                cache.status = Some(status.clone());
+                let persistent_snapshot_saved = persist_status_snapshot_best_effort(&repo, cache)?;
+                return Ok(incremental_status_result(
+                    cache,
+                    status,
+                    started,
+                    StatusTelemetry {
+                        duration_us: 0,
+                        paths_examined,
+                        metadata_cache_hits,
+                        metadata_cache_misses: changed_keys.len(),
+                        tree_cache_hit,
+                        status_cache_hit: false,
+                        persistent_snapshot_hit: false,
+                        persistent_snapshot_saved,
+                        stability_retries: 0,
+                    },
+                ));
+            }
+        }
+        precomputed_before = Some((
+            candidate_files.unwrap_or_else(|| cache.files.clone()),
+            candidate_artifacts.unwrap_or_else(|| cache.artifacts.clone()),
+            tracked,
+            untracked,
+        ));
     }
 
     // Worktree changes may preserve the serialized status and its state token.
     // They must nevertheless invalidate the analyzed conflict contents.
     cache.conflict_analysis = None;
     let previous_status = cache.status.clone();
-    let before_files = repo.index_files().map_err(repo_error)?;
-    let before_artifacts = repo.index_artifacts().map_err(repo_error)?;
-    let (before_tracked, before_untracked) =
-        worktree_fingerprints(&repo, &before_files, &before_artifacts)?;
+    let (before_files, before_artifacts, before_tracked, before_untracked) =
+        if let Some(precomputed) = precomputed_before {
+            precomputed
+        } else {
+            let before_files = repo.index_files().map_err(repo_error)?;
+            let before_artifacts = repo.index_artifacts().map_err(repo_error)?;
+            let (before_tracked, before_untracked) =
+                worktree_fingerprints(&repo, &before_files, &before_artifacts)?;
+            (
+                before_files,
+                before_artifacts,
+                before_tracked,
+                before_untracked,
+            )
+        };
     let status = collect_status(service)?;
     let after_head = repo.head_target().map_err(repo_error)?;
     let after_index = repo.read_index().map_err(repo_error)?;
@@ -4376,7 +4522,7 @@ fn refresh_incremental_status_once(
     }
     cache.files = repo.index_files().map_err(repo_error)?;
     cache.artifacts = repo.index_artifacts().map_err(repo_error)?;
-    let (tracked, untracked) = stable_worktree_fingerprints(&repo, &cache.files, &cache.artifacts)?;
+    let (tracked, untracked) = worktree_fingerprints(&repo, &cache.files, &cache.artifacts)?;
     // Never bind a classification from before a write to fingerprints from after it.
     // Unchanged path names and file types do not establish an unchanged worktree.
     if before_files != cache.files
@@ -4392,18 +4538,16 @@ fn refresh_incremental_status_once(
     cache.untracked_fingerprints = untracked;
     cache.head_target = head_target;
     cache.index = index;
+    cache.index_file_fingerprint = Some(fingerprint_path(&index_path)?);
     cache.index_metadata_initialized = true;
+    cache.repository_dirty = false;
     cache.initialized = true;
     if status_changed(previous_status.as_ref(), &status)? {
         cache.generation = cache.generation.saturating_add(1).max(1);
     }
     cache.status = Some(status.clone());
     let paths_examined = cache.tracked_fingerprints.len() + cache.untracked_fingerprints.len();
-    let persistent_snapshot_saved = match persist_status_snapshot(&repo, cache) {
-        Ok(saved) => saved,
-        Err(error) if error.code() == SdkErrorCode::Cancelled => return Err(error),
-        Err(_) => false,
-    };
+    let persistent_snapshot_saved = persist_status_snapshot_best_effort(&repo, cache)?;
     Ok(incremental_status_result(
         cache,
         status,
@@ -4420,6 +4564,17 @@ fn refresh_incremental_status_once(
             stability_retries: 0,
         },
     ))
+}
+
+fn persist_status_snapshot_best_effort(
+    repo: &Repository,
+    cache: &IncrementalStatusCache,
+) -> Result<bool> {
+    match persist_status_snapshot(repo, cache) {
+        Ok(saved) => Ok(saved),
+        Err(error) if error.code() == SdkErrorCode::Cancelled => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 fn refresh_conflicted_incremental_status(
@@ -4483,6 +4638,7 @@ fn refresh_conflicted_incremental_status(
     cache.head_target = head_target;
     cache.index = index;
     cache.index_metadata_initialized = true;
+    cache.repository_dirty = false;
     cache.initialized = true;
     cache.persistent_snapshot_attempted = false;
     cache.conflict_proof = Some(proof);
@@ -4637,33 +4793,62 @@ fn worktree_fingerprints(
     BTreeMap<String, TrackedFingerprint>,
     BTreeMap<String, FileFingerprint>,
 )> {
-    Ok((
-        tracked_fingerprints(repo, files, artifacts)?,
-        visible_untracked_fingerprints(repo, files, artifacts)?,
-    ))
-}
+    // Single-pass parallel worktree walk: stat each visible file once (without calling
+    // fs::canonicalize per file), then classify into tracked and untracked maps.
+    let visible = collect_all_visible_files_parallel(repo, files, artifacts)?;
 
-fn tracked_fingerprints(
-    repo: &Repository,
-    files: &BTreeMap<String, CommitFileState>,
-    artifacts: &BTreeMap<String, CommitArtifactState>,
-) -> Result<BTreeMap<String, TrackedFingerprint>> {
-    let mut fingerprints = BTreeMap::new();
+    let mut tracked = BTreeMap::new();
     for key in files.keys() {
         graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-        fingerprints.insert(
+        let path = repo.worktree().join(key);
+        let main = match visible.get(key) {
+            Some(fp) => Some(fp.clone()),
+            None => fingerprint_path(&path)?,
+        };
+        let sidecar = |suffix: &str| {
+            fingerprint_path(PathBuf::from(format!(
+                "{}{}",
+                path.to_string_lossy(),
+                suffix
+            )))
+        };
+        tracked.insert(
             key.clone(),
-            tracked_fingerprint(repo.worktree().join(key), true)?,
+            TrackedFingerprint {
+                main,
+                wal: sidecar("-wal")?,
+                shm: sidecar("-shm")?,
+                journal: sidecar("-journal")?,
+            },
         );
     }
     for key in artifacts.keys() {
         graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-        fingerprints.insert(
+        let main = match visible.get(key) {
+            Some(fp) => Some(fp.clone()),
+            None => fingerprint_path(repo.worktree().join(key))?,
+        };
+        tracked.insert(
             key.clone(),
-            tracked_fingerprint(repo.worktree().join(key), false)?,
+            TrackedFingerprint {
+                main,
+                wal: None,
+                shm: None,
+                journal: None,
+            },
         );
     }
-    Ok(fingerprints)
+
+    let mut untracked = BTreeMap::new();
+    for (key, fp) in visible {
+        if !files.contains_key(&key)
+            && !artifacts.contains_key(&key)
+            && !is_sqlite_sidecar_key(&key)
+        {
+            untracked.insert(key, fp);
+        }
+    }
+    Ok((tracked, untracked))
 }
 
 fn tracked_fingerprint(path: PathBuf, sqlite: bool) -> Result<TrackedFingerprint> {
@@ -4783,6 +4968,11 @@ fn load_persistent_status_snapshot(
             .and_then(|metadata| metadata.modified())
             .unwrap_or(UNIX_EPOCH)
     });
+    let expected_schema_prefix = format!("\"schema_version\":{STATUS_SNAPSHOT_SCHEMA_VERSION},");
+    let expected_meta_prefix =
+        format!("\"repository_metadata_fingerprint\":\"{repository_metadata_fingerprint}\"");
+    let expected_ignore_prefix =
+        format!("\"ignore_source_fingerprint\":\"{ignore_source_fingerprint}\"");
     for path in candidates.into_iter().rev().take(MAX_STATUS_SNAPSHOTS) {
         graft::repo::cancellation_checkpoint().map_err(repo_error)?;
         let Ok(metadata) = fs::metadata(&path) else {
@@ -4790,6 +4980,23 @@ fn load_persistent_status_snapshot(
         };
         if metadata.len() > STATUS_SNAPSHOT_MAX_BYTES {
             continue;
+        }
+        if metadata.len() > 64 * 1024 {
+            use std::io::Read;
+            let Ok(mut file) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut prefix_buf = [0_u8; 1024];
+            let Ok(read_len) = file.read(&mut prefix_buf) else {
+                continue;
+            };
+            let prefix = String::from_utf8_lossy(&prefix_buf[..read_len]);
+            if !prefix.contains(&expected_schema_prefix)
+                || !prefix.contains(&expected_meta_prefix)
+                || !prefix.contains(&expected_ignore_prefix)
+            {
+                continue;
+            }
         }
         let Ok(bytes) = fs::read(&path) else {
             continue;
@@ -4835,6 +5042,23 @@ fn load_persistent_status_snapshot(
     Ok(false)
 }
 
+#[derive(Serialize)]
+struct PersistedStatusSnapshotRef<'a> {
+    schema_version: u32,
+    repository_format_version: u32,
+    object_format: &'a str,
+    repository_metadata_fingerprint: String,
+    ignore_source_fingerprint: String,
+    head_target: &'a Option<String>,
+    index: &'a graft::repo::index::Index,
+    files: &'a BTreeMap<String, CommitFileState>,
+    artifacts: &'a BTreeMap<String, CommitArtifactState>,
+    tracked_fingerprints: &'a BTreeMap<String, TrackedFingerprint>,
+    untracked_fingerprints: &'a BTreeMap<String, FileFingerprint>,
+    status: &'a RepoStatus,
+    generation: u64,
+}
+
 fn persist_status_snapshot(repo: &Repository, cache: &IncrementalStatusCache) -> Result<bool> {
     graft::repo::cancellation_checkpoint().map_err(repo_error)?;
     let Some(status) = cache.status.as_ref() else {
@@ -4843,19 +5067,19 @@ fn persist_status_snapshot(repo: &Repository, cache: &IncrementalStatusCache) ->
     let mut status = status.clone();
     status.worktree = PathBuf::new();
     status.graft_dir = PathBuf::new();
-    let snapshot = PersistedStatusSnapshot {
+    let snapshot = PersistedStatusSnapshotRef {
         schema_version: STATUS_SNAPSHOT_SCHEMA_VERSION,
         repository_format_version: graft::repo::REPOSITORY_FORMAT_VERSION,
-        object_format: graft::repo::OBJECT_FORMAT.to_string(),
+        object_format: graft::repo::OBJECT_FORMAT,
         repository_metadata_fingerprint: repository_metadata_fingerprint(repo, &cache.index)?,
         ignore_source_fingerprint: ignore_source_fingerprint(repo)?,
-        head_target: cache.head_target.clone(),
-        index: cache.index.clone(),
-        files: cache.files.clone(),
-        artifacts: cache.artifacts.clone(),
-        tracked_fingerprints: cache.tracked_fingerprints.clone(),
-        untracked_fingerprints: cache.untracked_fingerprints.clone(),
-        status,
+        head_target: &cache.head_target,
+        index: &cache.index,
+        files: &cache.files,
+        artifacts: &cache.artifacts,
+        tracked_fingerprints: &cache.tracked_fingerprints,
+        untracked_fingerprints: &cache.untracked_fingerprints,
+        status: &status,
         generation: cache.generation,
     };
     let bytes = serde_json::to_vec(&snapshot).map_err(status_encode_error)?;
@@ -4887,11 +5111,7 @@ fn persist_status_snapshot(repo: &Repository, cache: &IncrementalStatusCache) ->
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(repository_command_error(error.into())),
         };
-        let write_result = (|| -> std::io::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
+        let write_result = file.write_all(&bytes);
         if let Err(error) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(repository_command_error(error.into()));
@@ -4910,7 +5130,6 @@ fn persist_status_snapshot(repo: &Repository, cache: &IncrementalStatusCache) ->
                 return Err(repository_command_error(error.into()));
             }
         }
-        let _ = fs::File::open(&directory).and_then(|directory| directory.sync_all());
         prune_status_snapshots(&directory, &final_path);
         return Ok(true);
     }
@@ -5071,35 +5290,185 @@ fn visible_untracked_fingerprints(
     files: &BTreeMap<String, CommitFileState>,
     artifacts: &BTreeMap<String, CommitArtifactState>,
 ) -> Result<BTreeMap<String, FileFingerprint>> {
-    let mut visible = BTreeMap::new();
-    let mut matcher = repo.ignore_matcher().map_err(repo_error)?;
-    collect_visible_files(repo, &mut matcher, repo.worktree(), &mut visible)?;
+    let mut visible = collect_all_visible_files_parallel(repo, files, artifacts)?;
     visible.retain(|key, _| {
         !files.contains_key(key) && !artifacts.contains_key(key) && !is_sqlite_sidecar_key(key)
     });
     Ok(visible)
 }
 
-fn collect_visible_files(
+enum CacheWorktreeScan {
+    Clean {
+        paths_examined: usize,
+    },
+    DirtyArtifacts {
+        paths_examined: usize,
+        matched_count: usize,
+        changed: Vec<(String, FileFingerprint)>,
+    },
+    Fallback,
+}
+
+#[derive(Default)]
+struct CacheScanPartial {
+    matched_tracked: usize,
+    matched_untracked: usize,
+    changed_tracked: Vec<(String, FileFingerprint)>,
+    untracked_changed: bool,
+}
+
+fn scan_worktree_against_cache(
+    repo: &Repository,
+    cache: &IncrementalStatusCache,
+) -> Result<CacheWorktreeScan> {
+    let mut root_matcher = repo.ignore_matcher().map_err(repo_error)?;
+    let mut root_subdirs: Vec<(PathBuf, String)> = Vec::new();
+    let mut partial = CacheScanPartial::default();
+    scan_dir_against_cache(
+        repo,
+        &mut root_matcher,
+        repo.worktree(),
+        "",
+        cache,
+        &mut partial,
+        Some(&mut root_subdirs),
+    )?;
+    let mut work_dirs: Vec<(PathBuf, String)> = Vec::new();
+    for (dir_path, dir_key) in root_subdirs {
+        scan_dir_against_cache(
+            repo,
+            &mut root_matcher,
+            &dir_path,
+            &dir_key,
+            cache,
+            &mut partial,
+            Some(&mut work_dirs),
+        )?;
+    }
+    if work_dirs.len() < 4 {
+        for (dir_path, dir_key) in work_dirs {
+            scan_dir_against_cache(
+                repo,
+                &mut root_matcher,
+                &dir_path,
+                &dir_key,
+                cache,
+                &mut partial,
+                None,
+            )?;
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(work_dirs.len());
+        let chunk_size = work_dirs.len().div_ceil(workers);
+        let cancel_ctx = graft::repo::CancellationContext::current();
+        let worker_results: Vec<Result<CacheScanPartial>> = std::thread::scope(|scope| {
+            work_dirs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let cancel_ctx = cancel_ctx.clone();
+                    scope.spawn(move || {
+                        cancel_ctx.run(|| {
+                            let mut local = CacheScanPartial::default();
+                            let mut matcher = repo.ignore_matcher().map_err(repo_error)?;
+                            for (dir_path, dir_key) in chunk {
+                                scan_dir_against_cache(
+                                    repo,
+                                    &mut matcher,
+                                    dir_path,
+                                    dir_key,
+                                    cache,
+                                    &mut local,
+                                    None,
+                                )?;
+                            }
+                            Ok(local)
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().expect("cache worktree scan worker panicked"))
+                .collect()
+        });
+        for part in worker_results {
+            let part = part?;
+            partial.matched_tracked += part.matched_tracked;
+            partial.matched_untracked += part.matched_untracked;
+            partial.untracked_changed |= part.untracked_changed;
+            partial.changed_tracked.extend(part.changed_tracked);
+        }
+    }
+
+    if partial.untracked_changed
+        || partial.matched_untracked != cache.untracked_fingerprints.len()
+        || partial.matched_tracked + partial.changed_tracked.len()
+            != cache.tracked_fingerprints.len()
+    {
+        return Ok(CacheWorktreeScan::Fallback);
+    }
+
+    // Verify SQLite sidecar fingerprints for all tracked SQLite databases (typically 0..few).
+    for key in cache.files.keys() {
+        graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+        let Some(cached_fp) = cache.tracked_fingerprints.get(key) else {
+            return Ok(CacheWorktreeScan::Fallback);
+        };
+        let path = repo.worktree().join(key);
+        let sidecar = |suffix: &str| {
+            fingerprint_path(PathBuf::from(format!(
+                "{}{}",
+                path.to_string_lossy(),
+                suffix
+            )))
+        };
+        if sidecar("-wal")? != cached_fp.wal
+            || sidecar("-shm")? != cached_fp.shm
+            || sidecar("-journal")? != cached_fp.journal
+        {
+            return Ok(CacheWorktreeScan::Fallback);
+        }
+    }
+
+    let paths_examined = cache.tracked_fingerprints.len() + cache.untracked_fingerprints.len();
+    if partial.changed_tracked.is_empty() {
+        Ok(CacheWorktreeScan::Clean { paths_examined })
+    } else {
+        Ok(CacheWorktreeScan::DirtyArtifacts {
+            paths_examined,
+            matched_count: partial.matched_tracked + partial.matched_untracked,
+            changed: partial.changed_tracked,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dir_against_cache(
     repo: &Repository,
     matcher: &mut graft::repo::RepoIgnoreMatcher,
     directory: &Path,
-    visible: &mut BTreeMap<String, FileFingerprint>,
+    rel_prefix: &str,
+    cache: &IncrementalStatusCache,
+    partial: &mut CacheScanPartial,
+    mut subdirs: Option<&mut Vec<(PathBuf, String)>>,
 ) -> Result<()> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if is_worktree_race_io(&error) => {
-            return Err(repository_stale_io("read worktree directory", error));
+    let entries = fs::read_dir(directory).map_err(|e| {
+        if is_worktree_race_io(&e) {
+            repository_stale_io("read worktree directory", e)
+        } else {
+            repository_command_error(e.into())
         }
-        Err(error) => return Err(repository_command_error(error.into())),
-    };
+    })?;
     for entry in entries {
         graft::repo::cancellation_checkpoint().map_err(repo_error)?;
-        let entry = entry.map_err(|error| {
-            if is_worktree_race_io(&error) {
-                repository_stale_io("read worktree directory entry", error)
+        let entry = entry.map_err(|e| {
+            if is_worktree_race_io(&e) {
+                repository_stale_io("read worktree directory entry", e)
             } else {
-                repository_command_error(error.into())
+                repository_command_error(e.into())
             }
         })?;
         let path = entry.path();
@@ -5108,20 +5477,222 @@ fn collect_visible_files(
         }
         let file_type = entry
             .file_type()
-            .map_err(|error| repository_stale_io("inspect worktree path type", error))?;
-        let key = repo.file_key(&path).map_err(repo_error)?;
-        if matcher
-            .is_ignored(&key, file_type.is_dir())
-            .map_err(repo_error)?
-        {
+            .map_err(|e| repository_stale_io("inspect worktree path type", e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(repo_error(graft::repo::RepoErr::NonUtf8Path(path)));
+        };
+        let key = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        let is_dir = file_type.is_dir();
+        let tracked_entry = if is_dir {
+            None
+        } else {
+            cache.tracked_fingerprints.get(&key)
+        };
+        if tracked_entry.is_none() && matcher.is_ignored(&key, is_dir).map_err(repo_error)? {
             continue;
         }
-        if file_type.is_dir() {
-            collect_visible_files(repo, matcher, &path, visible)?;
+        if is_dir {
+            if let Some(out) = subdirs.as_deref_mut() {
+                out.push((path, key));
+            } else {
+                scan_dir_against_cache(repo, matcher, &path, &key, cache, partial, None)?;
+            }
         } else if file_type.is_file() {
             match fingerprint_path(&path)? {
-                Some(fingerprint) if fingerprint.is_file => {
-                    visible.insert(key, fingerprint);
+                Some(fp) if fp.is_file => {
+                    if let Some(expected) = tracked_entry {
+                        if expected.main.as_ref() == Some(&fp) {
+                            partial.matched_tracked += 1;
+                        } else {
+                            partial.changed_tracked.push((key, fp));
+                        }
+                    } else if !is_sqlite_sidecar_key(&key) {
+                        if cache.untracked_fingerprints.get(&key) == Some(&fp) {
+                            partial.matched_untracked += 1;
+                        } else {
+                            partial.untracked_changed = true;
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(repository_stale_error(
+                        "worktree path changed type while it was being inspected",
+                    ));
+                }
+                None => {
+                    return Err(repository_stale_error(
+                        "worktree file disappeared while it was being inspected",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_all_visible_files_parallel(
+    repo: &Repository,
+    tracked_files: &BTreeMap<String, CommitFileState>,
+    tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+) -> Result<BTreeMap<String, FileFingerprint>> {
+    let mut flat = Vec::with_capacity(tracked_files.len() + tracked_artifacts.len());
+    let mut root_matcher = repo.ignore_matcher().map_err(repo_error)?;
+    let mut root_subdirs: Vec<(PathBuf, String)> = Vec::new();
+    collect_visible_dir(
+        repo,
+        &mut root_matcher,
+        repo.worktree(),
+        "",
+        tracked_files,
+        tracked_artifacts,
+        &mut flat,
+        Some(&mut root_subdirs),
+    )?;
+    let mut work_dirs: Vec<(PathBuf, String)> = Vec::new();
+    for (dir_path, dir_key) in root_subdirs {
+        collect_visible_dir(
+            repo,
+            &mut root_matcher,
+            &dir_path,
+            &dir_key,
+            tracked_files,
+            tracked_artifacts,
+            &mut flat,
+            Some(&mut work_dirs),
+        )?;
+    }
+    if work_dirs.len() < 4 {
+        for (dir_path, dir_key) in work_dirs {
+            collect_visible_dir(
+                repo,
+                &mut root_matcher,
+                &dir_path,
+                &dir_key,
+                tracked_files,
+                tracked_artifacts,
+                &mut flat,
+                None,
+            )?;
+        }
+        return Ok(flat.into_iter().collect());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(work_dirs.len());
+    let chunk_size = work_dirs.len().div_ceil(workers);
+    type VisibleBatch = Result<Vec<(String, FileFingerprint)>>;
+    let cancel_ctx = graft::repo::CancellationContext::current();
+    let partials: Vec<VisibleBatch> = std::thread::scope(|scope| {
+        work_dirs
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let cancel_ctx = cancel_ctx.clone();
+                scope.spawn(move || {
+                    cancel_ctx.run(|| {
+                        let mut local = Vec::new();
+                        let mut matcher = repo.ignore_matcher().map_err(repo_error)?;
+                        for (dir_path, dir_key) in chunk {
+                            collect_visible_dir(
+                                repo,
+                                &mut matcher,
+                                dir_path,
+                                dir_key,
+                                tracked_files,
+                                tracked_artifacts,
+                                &mut local,
+                                None,
+                            )?;
+                        }
+                        Ok(local)
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("visible file scan worker panicked"))
+            .collect()
+    });
+    for partial in partials {
+        flat.extend(partial?);
+    }
+    Ok(flat.into_iter().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_visible_dir(
+    repo: &Repository,
+    matcher: &mut graft::repo::RepoIgnoreMatcher,
+    directory: &Path,
+    rel_prefix: &str,
+    tracked_files: &BTreeMap<String, CommitFileState>,
+    tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+    visible: &mut Vec<(String, FileFingerprint)>,
+    mut subdirs: Option<&mut Vec<(PathBuf, String)>>,
+) -> Result<()> {
+    let entries = fs::read_dir(directory).map_err(|e| {
+        if is_worktree_race_io(&e) {
+            repository_stale_io("read worktree directory", e)
+        } else {
+            repository_command_error(e.into())
+        }
+    })?;
+    for entry in entries {
+        graft::repo::cancellation_checkpoint().map_err(repo_error)?;
+        let entry = entry.map_err(|e| {
+            if is_worktree_race_io(&e) {
+                repository_stale_io("read worktree directory entry", e)
+            } else {
+                repository_command_error(e.into())
+            }
+        })?;
+        let path = entry.path();
+        if repo.is_internal_worktree_path(&path) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| repository_stale_io("inspect worktree path type", e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(repo_error(graft::repo::RepoErr::NonUtf8Path(path)));
+        };
+        let key = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        let is_dir = file_type.is_dir();
+        let is_tracked_file =
+            !is_dir && (tracked_files.contains_key(&key) || tracked_artifacts.contains_key(&key));
+        if !is_tracked_file && matcher.is_ignored(&key, is_dir).map_err(repo_error)? {
+            continue;
+        }
+        if is_dir {
+            if let Some(out) = subdirs.as_deref_mut() {
+                out.push((path, key));
+            } else {
+                collect_visible_dir(
+                    repo,
+                    matcher,
+                    &path,
+                    &key,
+                    tracked_files,
+                    tracked_artifacts,
+                    visible,
+                    None,
+                )?;
+            }
+        } else if file_type.is_file() {
+            match fingerprint_path(&path)? {
+                Some(fp) if fp.is_file => {
+                    visible.push((key, fp));
                 }
                 Some(_) => {
                     return Err(repository_stale_error(
@@ -5478,29 +6049,6 @@ fn repo_error(error: graft::repo::RepoErr) -> SdkError {
     repository_command_error(error.into())
 }
 
-fn execute_json(
-    service: &mut RepositoryCommandService,
-    name: &str,
-    argument: Option<&str>,
-) -> Result<Value> {
-    let command = RepositoryCommand::parse(name, argument).map_err(repository_command_error)?;
-    let output = service
-        .execute(command)
-        .map_err(repository_command_error)?
-        .ok_or_else(|| {
-            SdkError::new(
-                SdkErrorCode::InvalidResponse,
-                format!("repository command `{name}` returned no JSON"),
-            )
-        })?;
-    serde_json::from_str(&output).map_err(|error| {
-        SdkError::new(
-            SdkErrorCode::InvalidResponse,
-            format!("repository command `{name}` returned invalid JSON: {error}"),
-        )
-    })
-}
-
 fn execute_json_command(
     service: &mut RepositoryCommandService,
     command: RepositoryCommand,
@@ -5702,31 +6250,69 @@ fn canonical_encrypted_host_target(target: &Path) -> e2ee::Result<PathBuf> {
     }
 }
 
-fn diff_argument(options: &DiffOptions) -> Result<Option<String>> {
-    if options.staged && (options.root.is_some() || options.from.is_some() || options.to.is_some())
-    {
+fn paginate_requested_paths(
+    raw: &[PathBuf],
+    limit: usize,
+    after: Option<&str>,
+) -> Result<(Vec<String>, usize, bool)> {
+    let mut paths = raw
+        .iter()
+        .map(|p| normalize_requested_path(p))
+        .collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    paths.dedup();
+    if let Some(after) = after {
+        paths.retain(|p| p.as_str() > after);
+    }
+    let requested = paths.len();
+    let has_more = paths.len() > limit;
+    paths.truncate(limit);
+    Ok((paths, requested, has_more))
+}
+
+fn validate_diff_revisions(
+    staged: bool,
+    root: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<()> {
+    if staged && (root.is_some() || from.is_some() || to.is_some()) {
         return Err(invalid_argument(
             "staged diff cannot be combined with revision targets",
         ));
     }
-    if options.root.is_some() && (options.from.is_some() || options.to.is_some()) {
+    if root.is_some() && (from.is_some() || to.is_some()) {
         return Err(invalid_argument(
             "root diff cannot be combined with from/to revisions",
         ));
     }
-    if options.from.is_none() && options.to.is_some() {
+    if from.is_none() && to.is_some() {
         return Err(invalid_argument("diff `to` requires a `from` revision"));
     }
+    if let Some(root) = root {
+        validate_revision(root)?;
+    }
+    if let Some(from) = from {
+        validate_revision(from)?;
+        if let Some(to) = to {
+            validate_revision(to)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_diff_command(options: &DiffOptions) -> Result<RepositoryCommand> {
+    validate_diff_revisions(
+        options.staged,
+        options.root.as_deref(),
+        options.from.as_deref(),
+        options.to.as_deref(),
+    )?;
     if options.table.is_some() && !options.rows {
         return Err(invalid_argument("diff `table` requires row details"));
     }
     if options.table.is_some() && options.path.is_none() {
         return Err(invalid_argument("diff `table` requires one explicit path"));
-    }
-
-    let mut parts = Vec::new();
-    if options.rows {
-        parts.push("--rows".to_string());
     }
     if let Some(table) = &options.table {
         if table.is_empty() {
@@ -5735,104 +6321,84 @@ fn diff_argument(options: &DiffOptions) -> Result<Option<String>> {
         if table.len() > 1_024 {
             return Err(invalid_argument("diff table exceeds 1,024 bytes"));
         }
-        parts.push("--table".to_string());
-        parts.push(quote_pragma_value(table)?);
-    }
-    if options.staged {
-        parts.push("--staged".to_string());
-    }
-    if let Some(root) = &options.root {
-        validate_revision(root)?;
-        parts.push("--root".to_string());
-        parts.push(root.clone());
-    }
-    if let Some(from) = &options.from {
-        validate_revision(from)?;
-        parts.push(from.clone());
-        if let Some(to) = &options.to {
-            validate_revision(to)?;
-            parts.push(to.clone());
+        if table.contains('\0') {
+            return Err(invalid_argument("diff value must not contain NUL"));
         }
     }
-    if let Some(path) = &options.path {
-        parts.push("--".to_string());
-        parts.push(quote_pragma_path(path)?);
-    }
-    Ok((!parts.is_empty()).then(|| parts.join(" ")))
+    let path = options
+        .path
+        .as_ref()
+        .map(|p| {
+            p.to_str()
+                .map(str::to_string)
+                .ok_or_else(|| invalid_argument("repository path is not valid UTF-8"))
+        })
+        .transpose()?;
+    RepositoryCommand::diff(RepositoryDiffOptions {
+        mode: options.rows.then_some(RepositoryDiffMode::Rows),
+        staged: options.staged,
+        root: options.root.clone(),
+        from: options.from.clone(),
+        to: options.to.clone(),
+        path,
+        table: options.table.clone(),
+        row_limit: None,
+        row_after: None,
+    })
+    .map_err(repository_command_error)
 }
 
-fn sqlite_diff_argument(options: &SqliteDiffPathsOptions, path: &Path) -> Result<String> {
-    if options.staged && (options.root.is_some() || options.from.is_some() || options.to.is_some())
-    {
-        return Err(invalid_argument(
-            "staged diff cannot be combined with root/from/to revisions",
-        ));
-    }
-    if options.root.is_some() && (options.from.is_some() || options.to.is_some()) {
-        return Err(invalid_argument(
-            "root diff cannot be combined with from/to revisions",
-        ));
-    }
-    if options.from.is_none() && options.to.is_some() {
-        return Err(invalid_argument("diff `to` requires a `from` revision"));
-    }
-    let mut parts = Vec::new();
-    match &options.response {
-        SqliteDiffResponse::Summary => parts.push("--sqlite-summary".to_string()),
+fn build_sqlite_diff_command(
+    options: &SqliteDiffPathsOptions,
+    path: &str,
+) -> Result<RepositoryCommand> {
+    validate_diff_revisions(
+        options.staged,
+        options.root.as_deref(),
+        options.from.as_deref(),
+        options.to.as_deref(),
+    )?;
+    let (mode, table, row_limit, row_after) = match &options.response {
+        SqliteDiffResponse::Summary => (RepositoryDiffMode::SqliteSummary, None, None, None),
         SqliteDiffResponse::Rows { table, limit, after } => {
             if table.is_empty() || table.len() > 1_024 {
                 return Err(invalid_argument(
                     "SQLite row diff table must contain between 1 and 1,024 bytes",
                 ));
             }
+            if table.contains('\0') {
+                return Err(invalid_argument("diff value must not contain NUL"));
+            }
             if *limit == 0 || *limit > 1_000 {
                 return Err(invalid_argument(
                     "SQLite row diff limit must be between 1 and 1,000",
                 ));
             }
-            parts.extend([
-                "--rows".to_string(),
-                "--table".to_string(),
-                quote_pragma_value(table)?,
-                "--row-limit".to_string(),
-                limit.to_string(),
-            ]);
-            if let Some(after) = after {
-                if after.is_empty() || after.len() > 1_024 {
-                    return Err(invalid_argument("SQLite row cursor is invalid"));
-                }
-                parts.push("--row-after".to_string());
-                parts.push(quote_pragma_value(after)?);
+            if let Some(after) = after
+                && (after.is_empty() || after.len() > 1_024 || after.contains('\0'))
+            {
+                return Err(invalid_argument("SQLite row cursor is invalid"));
             }
+            (
+                RepositoryDiffMode::Rows,
+                Some(table.clone()),
+                Some(*limit),
+                after.clone(),
+            )
         }
-    }
-    if options.staged {
-        parts.push("--staged".to_string());
-    }
-    if let Some(root) = &options.root {
-        validate_revision(root)?;
-        parts.push("--root".to_string());
-        parts.push(root.clone());
-    }
-    if let Some(from) = &options.from {
-        validate_revision(from)?;
-        parts.push(from.clone());
-        if let Some(to) = &options.to {
-            validate_revision(to)?;
-            parts.push(to.clone());
-        }
-    }
-    parts.push("--".to_string());
-    parts.push(quote_pragma_path(path)?);
-    Ok(parts.join(" "))
-}
-
-fn quote_pragma_value(value: &str) -> Result<String> {
-    if value.contains('\0') {
-        return Err(invalid_argument("diff value must not contain NUL"));
-    }
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    Ok(format!("\"{escaped}\""))
+    };
+    RepositoryCommand::diff(RepositoryDiffOptions {
+        mode: Some(mode),
+        staged: options.staged,
+        root: options.root.clone(),
+        from: options.from.clone(),
+        to: options.to.clone(),
+        path: Some(path.to_string()),
+        table,
+        row_limit,
+        row_after,
+    })
+    .map_err(repository_command_error)
 }
 
 fn ensure_expected_head(repo: &Repository, expected_head: Option<&str>) -> Result<()> {
@@ -6230,6 +6796,63 @@ fn read_semantic_merge_manifest(path: &Path) -> Result<SemanticMergeWorkspaceMan
     Ok(manifest)
 }
 
+fn load_semantic_merge_workspace(
+    repo: &Repository,
+    provider_token: &str,
+    expected_state_token: &str,
+) -> Result<(PathBuf, PathBuf, SemanticMergeWorkspaceManifest)> {
+    let workspace_path = semantic_merge_workspace_path(repo, provider_token)?;
+    let manifest_path = workspace_path.join("manifest.json");
+    let manifest = read_semantic_merge_manifest(&manifest_path)?;
+    validate_semantic_merge_workspace_paths(&manifest, &workspace_path)?;
+    validate_semantic_merge_record_state(&manifest, provider_token, expected_state_token)?;
+    Ok((workspace_path, manifest_path, manifest))
+}
+
+fn atomic_write_with_backup(
+    temp_dir: &Path,
+    prefix: &str,
+    path: &Path,
+    bytes: &[u8],
+    sync_parent: bool,
+) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let io_err = |e| repository_command_error(ErrCtx::IoErr(e));
+    fs::create_dir_all(temp_dir).map_err(io_err)?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = temp_dir.join(format!("{prefix}-{}-{seq}.tmp", std::process::id()));
+    let backup = temp_dir.join(format!("{prefix}-{}-{seq}.backup", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(io_err)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(io_err(error));
+    }
+    drop(file);
+    let had_original = path.is_file();
+    if had_original && let Err(error) = fs::rename(path, &backup) {
+        let _ = fs::remove_file(&temporary);
+        return Err(io_err(error));
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        if had_original {
+            let _ = fs::rename(&backup, path);
+        }
+        let _ = fs::remove_file(&temporary);
+        return Err(io_err(error));
+    }
+    if had_original {
+        let _ = fs::remove_file(backup);
+    }
+    if sync_parent {
+        let _ = fs::File::open(temp_dir).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
 fn write_semantic_merge_manifest(
     path: &Path,
     manifest: &SemanticMergeWorkspaceManifest,
@@ -6243,40 +6866,7 @@ fn write_semantic_merge_manifest(
     let parent = path
         .parent()
         .ok_or_else(|| invalid_argument("semantic merge manifest path has no parent directory"))?;
-    fs::create_dir_all(parent).map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(".manifest-{}-{nonce}.tmp", std::process::id()));
-    let backup = parent.join(format!(".manifest-{}-{nonce}.backup", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temporary);
-        return Err(repository_command_error(ErrCtx::IoErr(error)));
-    }
-    drop(file);
-    let had_original = path.is_file();
-    if had_original && let Err(error) = fs::rename(path, &backup) {
-        let _ = fs::remove_file(&temporary);
-        return Err(repository_command_error(ErrCtx::IoErr(error)));
-    }
-    if let Err(error) = fs::rename(&temporary, path) {
-        if had_original {
-            let _ = fs::rename(&backup, path);
-        }
-        let _ = fs::remove_file(&temporary);
-        return Err(repository_command_error(ErrCtx::IoErr(error)));
-    }
-    if had_original {
-        let _ = fs::remove_file(backup);
-    }
-    let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
-    Ok(())
+    atomic_write_with_backup(parent, ".manifest", path, &bytes, true)
 }
 
 fn validate_semantic_merge_manifest(
@@ -6582,52 +7172,21 @@ fn write_merge_text_result(repo: &Repository, path: &Path, bytes: &[u8]) -> Resu
             "edited merge path has no parent directory",
         ));
     };
-    fs::create_dir_all(parent).map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
+    fs::create_dir_all(parent).map_err(|e| repository_command_error(ErrCtx::IoErr(e)))?;
     repo.file_key(path).map_err(repo_error)?;
-    let temp_directory = repo.graft_dir().join("tmp");
-    fs::create_dir_all(&temp_directory)
-        .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp_path = temp_directory.join(format!(
-        "sdk-merge-result-{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let backup_path = temp_directory.join(format!(
-        "sdk-merge-result-{}-{nonce}.backup",
-        std::process::id()
-    ));
-    let mut temp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-    if let Err(error) = temp.write_all(bytes).and_then(|()| temp.sync_all()) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(repository_command_error(ErrCtx::IoErr(error)));
-    }
-    drop(temp);
-    let had_original = path.exists();
-    if had_original {
-        fs::rename(path, &backup_path)
-            .map_err(|error| repository_command_error(ErrCtx::IoErr(error)))?;
-    }
-    if let Err(error) = fs::rename(&temp_path, path) {
-        if had_original {
-            let _ = fs::rename(&backup_path, path);
-        }
-        let _ = fs::remove_file(&temp_path);
-        return Err(repository_command_error(ErrCtx::IoErr(error)));
-    }
-    if had_original {
-        let _ = fs::remove_file(backup_path);
-    }
-    Ok(())
+    atomic_write_with_backup(
+        &repo.graft_dir().join("tmp"),
+        "sdk-merge-result",
+        path,
+        bytes,
+        false,
+    )
 }
 
-fn remote_branch_argument(remote: Option<&str>, branch: Option<&str>) -> Result<Option<String>> {
+fn validate_remote_branch(
+    remote: Option<&str>,
+    branch: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
     if let Some(remote) = remote {
         validate_remote_name(remote)?;
     }
@@ -6635,10 +7194,10 @@ fn remote_branch_argument(remote: Option<&str>, branch: Option<&str>) -> Result<
         validate_branch_name(branch)?;
     }
     Ok(match (remote, branch) {
-        (None, None) => None,
-        (Some(remote), None) => Some(remote.to_string()),
-        (Some(remote), Some(branch)) => Some(format!("{remote} {branch}")),
-        (None, Some(branch)) => Some(format!("origin {branch}")),
+        (None, None) => (None, None),
+        (Some(remote), None) => (Some(remote.to_string()), None),
+        (Some(remote), Some(branch)) => (Some(remote.to_string()), Some(branch.to_string())),
+        (None, Some(branch)) => (Some("origin".to_string()), Some(branch.to_string())),
     })
 }
 
@@ -6685,49 +7244,53 @@ fn validate_sdk_remote_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_remote_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.starts_with('-')
-        || name
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-        || name.contains(['/', '\\'])
-    {
-        return Err(invalid_argument("invalid repository remote name"));
+fn validate_http_remote_config(config: &RemoteConfig) -> Result<()> {
+    if let RemoteConfig::Http { url, .. } | RemoteConfig::EncryptedHttp { url, .. } = config {
+        let uri = url
+            .strip_prefix("http://")
+            .map_or_else(|| url.clone(), |loc| format!("graft+http://{loc}"));
+        validate_sdk_remote_url(&uri)?;
     }
     Ok(())
+}
+
+#[cfg(all(feature = "e2ee", not(target_arch = "wasm32")))]
+fn check_init_remote_binding(repo: &Repository, remote: &str, config: &RemoteConfig) -> Result<()> {
+    if repo.config().map_err(repo_error)?.remotes.get(remote) != Some(config) {
+        return Err(SdkError::new(
+            SdkErrorCode::Encrypted(EncryptedErrorCode::StaleObservation),
+            "initialization remote binding changed",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "e2ee", any(unix, windows), not(target_arch = "wasm32")))]
+fn e2ee_host_err(message: &'static str) -> impl Fn(e2ee::EncryptionError) -> SdkError + Copy {
+    move |error| SdkError::new(encrypted_errors::encryption_error_code(&error), message)
+}
+
+fn validate_ref_token(value: &str, forbid_slashes: bool, message: &'static str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || (forbid_slashes && value.contains(['/', '\\']))
+    {
+        return Err(invalid_argument(message));
+    }
+    Ok(())
+}
+
+fn validate_remote_name(name: &str) -> Result<()> {
+    validate_ref_token(name, true, "invalid repository remote name")
 }
 
 fn validate_branch_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.starts_with('-')
-        || name
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return Err(invalid_argument("invalid repository branch name"));
-    }
-    Ok(())
+    validate_ref_token(name, false, "invalid repository branch name")
 }
 
 fn validate_revision(revision: &str) -> Result<()> {
-    if revision.is_empty()
-        || revision
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-        || revision.starts_with('-')
-    {
-        return Err(invalid_argument("invalid repository revision"));
-    }
-    Ok(())
-}
-
-fn quote_pragma_path(path: &Path) -> Result<String> {
-    let raw = path
-        .to_str()
-        .ok_or_else(|| invalid_argument("repository path is not valid UTF-8"))?;
-    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-    Ok(format!("\"{escaped}\""))
+    validate_ref_token(revision, false, "invalid repository revision")
 }
 
 fn invalid_argument(message: impl Into<String>) -> SdkError {
@@ -12060,5 +12623,172 @@ mod tests {
             let error = session.push(Some("origin"), Some(branch)).unwrap_err();
             assert_eq!(error.code(), SdkErrorCode::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn restore_paths_restores_modified_files_inside_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file_a = docs.join("a.txt");
+        let file_b = docs.join("b.txt");
+        fs::write(&file_a, "committed-a\n").unwrap();
+        fs::write(&file_b, "committed-b\n").unwrap();
+
+        let session = RepositorySession::new(dir.path());
+        session.open().unwrap();
+        session.init().unwrap();
+        session.add_all().unwrap();
+        session.commit("initial docs").unwrap();
+
+        fs::write(&file_a, "modified-a\n").unwrap();
+        fs::write(&file_b, "modified-b\n").unwrap();
+
+        let restored = session
+            .restore_paths(&RestorePathsOptions {
+                paths: vec![PathBuf::from("docs")],
+                source: None,
+                expected_head: None,
+                require_clean: false,
+            })
+            .unwrap();
+        assert_eq!(restored.paths.len(), 1);
+        assert_eq!(restored.paths[0].path, "docs");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "committed-a\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "committed-b\n");
+    }
+
+    #[test]
+    fn sqlite_row_diff_after_delete_and_vacuum_does_not_misreport_cross_page_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("space.eidos");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            let payload = "x".repeat(200);
+            let mut stmt = conn
+                .prepare("INSERT INTO records (id, payload) VALUES (?1, ?2)")
+                .unwrap();
+            for i in 1..=300_i64 {
+                stmt.execute(rusqlite::params![i, format!("{payload}-{i}")])
+                    .unwrap();
+            }
+        }
+
+        let session = RepositorySession::new(dir.path());
+        session.open().unwrap();
+        session.init().unwrap();
+        session.add_all().unwrap();
+        let c1 = session.commit("initial 300 rows").unwrap();
+        let rev1 = c1["commit"]["id"].as_str().unwrap().to_string();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM records WHERE id = 1", [])
+                .unwrap();
+            conn.execute_batch("VACUUM;").unwrap();
+        }
+
+        session.add_all().unwrap();
+        let c2 = session.commit("delete id 1 and vacuum").unwrap();
+        let rev2 = c2["commit"]["id"].as_str().unwrap().to_string();
+
+        let summary = session
+            .diff_sqlite_paths(&SqliteDiffPathsOptions {
+                paths: vec![PathBuf::from("space.eidos")],
+                staged: false,
+                staged_fallback: false,
+                root: None,
+                from: Some(rev1.clone()),
+                to: Some(rev2.clone()),
+                response: SqliteDiffResponse::Summary,
+                limit: 10,
+                after: None,
+            })
+            .unwrap();
+        let summaries = summary.paths[0].diff["files"][0]["summaries"]
+            .as_array()
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["name"], "records");
+        assert_eq!(summaries[0]["deletes"], 1);
+        assert_eq!(summaries[0]["inserts"], 0);
+        assert_eq!(summaries[0]["updates"], 0);
+
+        let rows = session
+            .diff_sqlite_paths(&SqliteDiffPathsOptions {
+                paths: vec![PathBuf::from("space.eidos")],
+                staged: false,
+                staged_fallback: false,
+                root: None,
+                from: Some(rev1),
+                to: Some(rev2),
+                response: SqliteDiffResponse::Rows {
+                    table: "records".to_string(),
+                    limit: 50,
+                    after: None,
+                },
+                limit: 10,
+                after: None,
+            })
+            .unwrap();
+        let row_changes = rows.paths[0].diff["files"][0]["tables"][0]["changes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(row_changes.len(), 1);
+        assert_eq!(row_changes[0]["op"], "delete");
+        assert_eq!(row_changes[0]["rowid"], 1);
+    }
+
+    #[test]
+    fn add_all_stages_sqlite_database_that_replaced_plain_tracked_file_as_sqlite_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data.eidos");
+        fs::write(&target, "plain text placeholder\n").unwrap();
+
+        let session = RepositorySession::new(dir.path());
+        session.open().unwrap();
+        session.init().unwrap();
+        session.add_all().unwrap();
+        session.commit("initial placeholder").unwrap();
+
+        // Replace the tracked plain text file with a valid SQLite database.
+        fs::remove_file(&target).unwrap();
+        {
+            let conn = Connection::open(&target).unwrap();
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO items (id, name) VALUES (1, 'ok')", [])
+                .unwrap();
+        }
+
+        session.add_all().unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let index = repo.read_index().unwrap();
+        let entry = index
+            .stage0_entries()
+            .find(|e| e.path == "data.eidos")
+            .expect("data.eidos must be staged");
+        assert!(
+            entry.file.is_some(),
+            "replaced SQLite database must be staged as a SQLite snapshot"
+        );
+        assert!(
+            entry.artifact.is_none(),
+            "replaced SQLite database must not be staged as a plain artifact"
+        );
+
+        let committed = session.commit("replace with sqlite").unwrap();
+        let head_id = committed["commit"]["id"].as_str().unwrap();
+        let commit_obj = repo.read_commit(head_id).unwrap();
+        assert!(commit_obj.files.contains_key("data.eidos"));
+        assert!(!commit_obj.artifacts.contains_key("data.eidos"));
     }
 }

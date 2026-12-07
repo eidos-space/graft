@@ -5,7 +5,6 @@ use std::{
 };
 
 use graft::{
-    GraftErr,
     core::VolumeId,
     remote::RemoteCredentials,
     repo::{CommitFileState, CommitTableSummary, Repository, UserConfig},
@@ -28,6 +27,12 @@ impl RepoRuntimeRegistry {
         Self { base, runtimes: Default::default() }
     }
 
+    pub(crate) fn new_with_repo(base: Runtime, graft_dir: PathBuf) -> Self {
+        let mut runtimes = HashMap::new();
+        runtimes.insert(graft_dir, base.clone());
+        Self { base, runtimes: Mutex::new(runtimes) }
+    }
+
     pub(crate) fn runtime_for(&self, repo: &Repository) -> Result<Runtime, ErrCtx> {
         let key = repo.graft_dir().to_path_buf();
         if let Some(runtime) = self.runtimes.lock().get(&key) {
@@ -36,8 +41,8 @@ impl RepoRuntimeRegistry {
 
         let runtime = self
             .base
-            .fork_with_storage_path(repo.store_dir())
-            .map_err(GraftErr::from)?;
+            .fork_with_lazy_storage_path(repo.store_dir())
+            .map_err(graft::GraftErr::from)?;
         self.runtimes.lock().insert(key, runtime.clone());
         Ok(runtime)
     }
@@ -50,7 +55,7 @@ impl RepoRuntimeRegistry {
 pub(crate) struct RepositorySessionContext {
     runtime: Runtime,
     pub(crate) tag: String,
-    pub(crate) vid: VolumeId,
+    vid: Mutex<Option<VolumeId>>,
     pub(crate) repo: Option<Repository>,
     user_identity: Option<UserConfig>,
     remote_credentials: RemoteCredentials,
@@ -77,11 +82,10 @@ impl RepositorySessionContext {
         repo_runtimes: Arc<RepoRuntimeRegistry>,
         user_identity: Option<UserConfig>,
     ) -> Result<Self, ErrCtx> {
-        let volume = runtime.volume_open(None, None, None)?;
         Ok(Self {
             runtime,
             tag,
-            vid: volume.vid,
+            vid: Mutex::new(None),
             repo,
             user_identity,
             remote_credentials: RemoteCredentials::environment(),
@@ -91,6 +95,16 @@ impl RepositorySessionContext {
             row_merge_plans: Mutex::new(BTreeMap::new()),
             row_merge_table_summaries: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn ensure_volume(&self) -> Result<VolumeId, ErrCtx> {
+        let mut guard = self.vid.lock();
+        if let Some(vid) = guard.as_ref() {
+            return Ok(vid.clone());
+        }
+        let vid = self.runtime.volume_open(None, None, None)?.vid;
+        *guard = Some(vid.clone());
+        Ok(vid)
     }
 
     pub(crate) fn runtime(&self) -> &Runtime {
@@ -191,13 +205,14 @@ impl RepositorySessionContext {
     }
 
     fn switch_runtime(&mut self, runtime: Runtime) -> Result<(), ErrCtx> {
-        self.vid = runtime.volume_open(None, None, None)?.vid;
+        *self.vid.lock() = None;
         self.runtime = runtime;
         Ok(())
     }
 
     pub(crate) fn snapshot_or_latest(&self) -> Result<Snapshot, ErrCtx> {
-        Ok(self.runtime.volume_snapshot(&self.vid)?)
+        let vid = self.ensure_volume()?;
+        Ok(self.runtime.volume_snapshot(&vid)?)
     }
 
     pub(crate) const fn is_idle(&self) -> bool {
@@ -205,18 +220,19 @@ impl RepositorySessionContext {
     }
 
     pub(crate) fn switch_volume(&mut self, vid: &VolumeId) -> Result<(), ErrCtx> {
-        self.vid = vid.clone();
+        *self.vid.lock() = Some(vid.clone());
         Ok(())
     }
 
     pub(crate) fn clear_volume_binding(&mut self) -> Result<(), ErrCtx> {
-        self.vid = self.runtime.volume_open(None, None, None)?.vid;
+        *self.vid.lock() = None;
         Ok(())
     }
 
     pub(crate) fn reader(&self) -> Result<VolumeReadRef<'_>, ErrCtx> {
+        let vid = self.ensure_volume()?;
         Ok(VolumeReadRef::Reader(std::borrow::Cow::Owned(
-            self.runtime.volume_reader(self.vid.clone())?,
+            self.runtime.volume_reader(vid)?,
         )))
     }
 }

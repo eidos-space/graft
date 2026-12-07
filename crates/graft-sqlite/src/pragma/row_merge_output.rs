@@ -38,21 +38,7 @@ pub(super) fn format_current_file_row_merge_analysis(
     key: &str,
     remote: Option<Arc<Remote>>,
 ) -> Result<Option<String>, ErrCtx> {
-    let index = repo.read_index()?;
-    let mut base = None;
-    let mut ours = None;
-    let mut theirs = None;
-
-    for entry in index.entries.iter().filter(|entry| entry.path == key) {
-        match entry.stage {
-            graft::repo::index::IndexStage::Base => base = entry.file.as_ref(),
-            graft::repo::index::IndexStage::Ours => ours = entry.file.as_ref(),
-            graft::repo::index::IndexStage::Theirs => theirs = entry.file.as_ref(),
-            graft::repo::index::IndexStage::Normal => {}
-        }
-    }
-
-    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+    let Some((base, ours, theirs)) = current_file_conflict_states(repo, key)? else {
         return Ok(Some(formatdoc!(
             "
             Row-level analysis for {key}:
@@ -60,11 +46,8 @@ pub(super) fn format_current_file_row_merge_analysis(
             "
         )));
     };
-
-    hydrate_repo_file_state_for(runtime, base, None, RepoSnapshotPurpose::Merge)?;
-    hydrate_repo_file_state_for(runtime, ours, None, RepoSnapshotPurpose::Merge)?;
-    hydrate_repo_file_state_for(runtime, theirs, remote, RepoSnapshotPurpose::Merge)?;
-    let plan = plan_repo_snapshot_merge(runtime, file, repo, base, ours, theirs)?;
+    hydrate_merge_states(runtime, &base, &ours, &theirs, remote)?;
+    let plan = plan_repo_snapshot_merge(runtime, file, repo, &base, &ours, &theirs)?;
     let analysis = &plan.analysis;
     let mut f = String::new();
     writeln!(&mut f, "Row-level analysis for {key}:")?;
@@ -130,6 +113,42 @@ pub(super) fn current_file_status_row_merge_analysis(
     current_file_row_merge_analysis(runtime, file, repo, &key, remote)
 }
 
+fn hydrate_merge_states(
+    runtime: &Runtime,
+    base: &CommitFileState,
+    ours: &CommitFileState,
+    theirs: &CommitFileState,
+    remote: Option<Arc<Remote>>,
+) -> Result<(), ErrCtx> {
+    hydrate_repo_file_state_for(runtime, base, None, RepoSnapshotPurpose::Merge)?;
+    hydrate_repo_file_state_for(runtime, ours, None, RepoSnapshotPurpose::Merge)?;
+    hydrate_repo_file_state_for(runtime, theirs, remote, RepoSnapshotPurpose::Merge)
+}
+
+fn unavailable_row_merge_analysis(
+    path: String,
+    blocked_reason: &'static str,
+    message: String,
+) -> JsonRowMergeAnalysis {
+    JsonRowMergeAnalysis {
+        path,
+        available: false,
+        can_auto_merge: false,
+        ours_changes: 0,
+        theirs_changes: 0,
+        apply_changes: 0,
+        opaque_changes: 0,
+        resolved_opaque_changes: 0,
+        resolved_opaque_change_details: vec![],
+        apply_policy: row_merge_apply_policy(&crate::row_merge::RowMergePolicy::default()),
+        limitations: vec![],
+        blocked_reasons: vec![blocked_reason],
+        row_conflicts: vec![],
+        schema_conflicts: vec![],
+        message: Some(message),
+    }
+}
+
 pub(super) fn current_file_status_row_merge_analysis_lossy(
     runtime: &Runtime,
     file: &RepositorySessionContext,
@@ -143,23 +162,11 @@ pub(super) fn current_file_status_row_merge_analysis_lossy(
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "db.sqlite3".to_string());
-            Some(JsonRowMergeAnalysis {
+            Some(unavailable_row_merge_analysis(
                 path,
-                available: false,
-                can_auto_merge: false,
-                ours_changes: 0,
-                theirs_changes: 0,
-                apply_changes: 0,
-                opaque_changes: 0,
-                resolved_opaque_changes: 0,
-                resolved_opaque_change_details: vec![],
-                apply_policy: row_merge_apply_policy(&crate::row_merge::RowMergePolicy::default()),
-                limitations: vec![],
-                blocked_reasons: vec!["analysis_error"],
-                row_conflicts: vec![],
-                schema_conflicts: vec![],
-                message: Some(format!("row-level analysis unavailable: {err}")),
-            })
+                "analysis_error",
+                format!("row-level analysis unavailable: {err}"),
+            ))
         }
     }
 }
@@ -177,28 +184,14 @@ pub(super) fn current_file_row_merge_analysis(
     }
 
     let Some((base, ours, theirs)) = current_file_conflict_states(repo, key)? else {
-        return Ok(Some(JsonRowMergeAnalysis {
-            path: key.to_string(),
-            available: false,
-            can_auto_merge: false,
-            ours_changes: 0,
-            theirs_changes: 0,
-            apply_changes: 0,
-            opaque_changes: 0,
-            resolved_opaque_changes: 0,
-            resolved_opaque_change_details: vec![],
-            apply_policy: row_merge_apply_policy(&crate::row_merge::RowMergePolicy::default()),
-            limitations: vec![],
-            blocked_reasons: vec!["add_delete_conflict"],
-            row_conflicts: vec![],
-            schema_conflicts: vec![],
-            message: Some("merge involves add/delete of this tracked path".to_string()),
-        }));
+        return Ok(Some(unavailable_row_merge_analysis(
+            key.to_string(),
+            "add_delete_conflict",
+            "merge involves add/delete of this tracked path".to_string(),
+        )));
     };
 
-    hydrate_repo_file_state_for(runtime, &base, None, RepoSnapshotPurpose::Merge)?;
-    hydrate_repo_file_state_for(runtime, &ours, None, RepoSnapshotPurpose::Merge)?;
-    hydrate_repo_file_state_for(runtime, &theirs, remote, RepoSnapshotPurpose::Merge)?;
+    hydrate_merge_states(runtime, &base, &ours, &theirs, remote)?;
 
     let plan = plan_repo_snapshot_merge(runtime, file, repo, &base, &ours, &theirs)?;
     let row_conflicts: Vec<JsonRowMergeConflict> = plan
@@ -239,8 +232,12 @@ pub(super) fn current_file_row_merge_analysis(
             reason: conflict.reason.as_str(),
             name: conflict.name.clone(),
             entry_type: conflict.entry_type.clone(),
-            ours: conflict.ours.map(schema_change_kind_label),
-            theirs: conflict.theirs.map(schema_change_kind_label),
+            ours: conflict
+                .ours
+                .map(crate::row_level_diff::SchemaChangeKind::as_str),
+            theirs: conflict
+                .theirs
+                .map(crate::row_level_diff::SchemaChangeKind::as_str),
             column_changes: json_schema_column_changes(&conflict.column_changes),
             message: conflict.message,
         })
@@ -441,22 +438,13 @@ pub(super) fn conflict_path_descriptor(
     repo: &Repository,
     key: &str,
 ) -> Result<(RepoTrackedPathKind, RepoPathStorage), ErrCtx> {
-    let index = repo.read_index()?;
-    for entry in index.entries.iter().filter(|entry| entry.path == key) {
-        if entry.file.is_some() {
-            return Ok((
-                RepoTrackedPathKind::SqliteDatabase,
-                RepoPathStorage::SqliteSnapshot,
-            ));
-        }
-        if let Some(artifact) = &entry.artifact {
-            return Ok((
-                artifact_checkout_path_kind(artifact),
-                artifact_checkout_path_storage(artifact),
-            ));
-        }
-    }
-    Ok((RepoTrackedPathKind::BinaryFile, RepoPathStorage::Inline))
+    let entries: Vec<_> = repo
+        .read_index()?
+        .entries
+        .into_iter()
+        .filter(|entry| entry.path == key)
+        .collect();
+    Ok(conflict_path_descriptor_from_entries(&entries))
 }
 
 pub(super) fn repo_path_conflict_artifacts(
@@ -509,9 +497,7 @@ pub(super) fn repo_path_conflict_artifacts(
     };
 
     let result = (|| {
-        hydrate_repo_file_state_for(runtime, &base, None, RepoSnapshotPurpose::Merge)?;
-        hydrate_repo_file_state_for(runtime, &ours, None, RepoSnapshotPurpose::Merge)?;
-        hydrate_repo_file_state_for(runtime, &theirs, remote, RepoSnapshotPurpose::Merge)?;
+        hydrate_merge_states(runtime, &base, &ours, &theirs, remote)?;
         let plan = plan_repo_snapshot_merge(runtime, file, repo, &base, &ours, &theirs)?;
         let mut artifacts = Vec::new();
 
@@ -553,131 +539,82 @@ pub(super) fn repo_path_conflict_artifacts(
                 (!cells.is_empty() && cells.iter().all(|cell| cell.resolution.is_some()))
                     .then_some("cells")
             });
-            let artifact = JsonConflictArtifact {
-                id: format!(
-                    "{}:row:{}:{}",
-                    key,
-                    conflict.table,
-                    row_identity_label(&conflict.identity)
-                ),
-                path: key.to_string(),
-                path_kind: "sqlite_database",
-                storage: path_storage_label,
-                kind: "row",
-                reason: conflict.reason.as_str(),
-                status: if resolution.is_some() {
-                    "resolved"
-                } else {
-                    "unresolved"
-                },
-                resolution,
-                auto_resolvable: None,
-                recommended_result: None,
-                recommended_action: None,
-                table: Some(conflict.table.clone()),
-                columns: Some(conflict.columns.clone()).filter(|columns| !columns.is_empty()),
-                rowid: conflict.identity.rowid(),
-                ours_rowid: conflict.ours_identity.rowid(),
-                theirs_rowid: conflict.theirs_identity.rowid(),
-                key: json_row_identity(&conflict.identity).1,
-                ours_key: json_row_identity(&conflict.ours_identity).1,
-                theirs_key: json_row_identity(&conflict.theirs_identity).1,
-                semantic_key: conflict.semantic_key.clone(),
-                semantic_key_collations: json_semantic_key_collations(
-                    conflict.semantic_key_collations.as_deref(),
-                ),
-                cells,
-                name: None,
-                entry_type: None,
-                column_changes: Vec::new(),
-                change: None,
-                owner: None,
-                ours_op: Some(row_change_kind_label(conflict.ours)),
-                theirs_op: Some(row_change_kind_label(conflict.theirs)),
-                base_row: json_record_values_opt(conflict.base_row.as_ref()),
-                ours_row: json_record_values_opt(conflict.ours_row.as_ref()),
-                theirs_row: json_record_values_opt(conflict.theirs_row.as_ref()),
-                message: None,
+            let mut artifact = file_conflict_artifact(
+                key,
+                "sqlite_database",
+                path_storage_label,
+                "row",
+                conflict.reason.as_str(),
+                None,
+            );
+            artifact.id = format!(
+                "{}:row:{}:{}",
+                key,
+                conflict.table,
+                row_identity_label(&conflict.identity)
+            );
+            artifact.status = if resolution.is_some() {
+                "resolved"
+            } else {
+                "unresolved"
             };
+            artifact.resolution = resolution;
+            artifact.table = Some(conflict.table.clone());
+            artifact.columns = Some(conflict.columns.clone()).filter(|c| !c.is_empty());
+            artifact.rowid = conflict.identity.rowid();
+            artifact.ours_rowid = conflict.ours_identity.rowid();
+            artifact.theirs_rowid = conflict.theirs_identity.rowid();
+            artifact.key = json_row_identity(&conflict.identity).1;
+            artifact.ours_key = json_row_identity(&conflict.ours_identity).1;
+            artifact.theirs_key = json_row_identity(&conflict.theirs_identity).1;
+            artifact.semantic_key = conflict.semantic_key.clone();
+            artifact.semantic_key_collations =
+                json_semantic_key_collations(conflict.semantic_key_collations.as_deref());
+            artifact.cells = cells;
+            artifact.ours_op = Some(row_change_kind_label(conflict.ours));
+            artifact.theirs_op = Some(row_change_kind_label(conflict.theirs));
+            artifact.base_row = json_record_values_opt(conflict.base_row.as_ref());
+            artifact.ours_row = json_record_values_opt(conflict.ours_row.as_ref());
+            artifact.theirs_row = json_record_values_opt(conflict.theirs_row.as_ref());
             artifacts.push(artifact);
         }
 
         for conflict in plan.schema_conflicts() {
-            let mut artifact = JsonConflictArtifact {
-                id: format!("{}:schema:{}:{}", key, conflict.entry_type, conflict.name),
-                path: key.to_string(),
-                path_kind: "sqlite_database",
-                storage: path_storage_label,
-                kind: "schema",
-                reason: conflict.reason.as_str(),
-                status: "unresolved",
-                resolution: None,
-                auto_resolvable: None,
-                recommended_result: None,
-                recommended_action: None,
-                table: None,
-                columns: None,
-                rowid: None,
-                ours_rowid: None,
-                theirs_rowid: None,
-                key: None,
-                ours_key: None,
-                theirs_key: None,
-                semantic_key: None,
-                semantic_key_collations: None,
-                cells: Vec::new(),
-                name: Some(conflict.name.clone()),
-                entry_type: Some(conflict.entry_type.clone()),
-                column_changes: json_schema_column_changes(&conflict.column_changes),
-                change: None,
-                owner: None,
-                ours_op: conflict.ours.map(schema_change_kind_label),
-                theirs_op: conflict.theirs.map(schema_change_kind_label),
-                base_row: None,
-                ours_row: None,
-                theirs_row: None,
-                message: Some(conflict.message.to_string()),
-            };
+            let mut artifact = file_conflict_artifact(
+                key,
+                "sqlite_database",
+                path_storage_label,
+                "schema",
+                conflict.reason.as_str(),
+                Some(conflict.message.to_string()),
+            );
+            artifact.id = format!("{}:schema:{}:{}", key, conflict.entry_type, conflict.name);
+            artifact.name = Some(conflict.name.clone());
+            artifact.entry_type = Some(conflict.entry_type.clone());
+            artifact.column_changes = json_schema_column_changes(&conflict.column_changes);
+            artifact.ours_op = conflict
+                .ours
+                .map(crate::row_level_diff::SchemaChangeKind::as_str);
+            artifact.theirs_op = conflict
+                .theirs
+                .map(crate::row_level_diff::SchemaChangeKind::as_str);
             apply_path_resolution(&mut artifact, path_resolution);
             artifacts.push(artifact);
         }
 
         for change in plan.unresolved_opaque_changes() {
-            let mut artifact = JsonConflictArtifact {
-                id: format!("{}:opaque:{}:{}", key, change.reason.as_str(), change.name),
-                path: key.to_string(),
-                path_kind: "sqlite_database",
-                storage: path_storage_label,
-                kind: "opaque",
-                reason: change.reason.as_str(),
-                status: "unresolved",
-                resolution: None,
-                auto_resolvable: None,
-                recommended_result: None,
-                recommended_action: None,
-                table: None,
-                columns: None,
-                rowid: None,
-                ours_rowid: None,
-                theirs_rowid: None,
-                key: None,
-                ours_key: None,
-                theirs_key: None,
-                semantic_key: None,
-                semantic_key_collations: None,
-                cells: Vec::new(),
-                name: Some(change.name.clone()),
-                entry_type: None,
-                column_changes: Vec::new(),
-                change: Some(change.change.as_str()),
-                owner: change.owner.clone(),
-                ours_op: None,
-                theirs_op: None,
-                base_row: None,
-                ours_row: None,
-                theirs_row: None,
-                message: Some(opaque_conflict_message(change).to_string()),
-            };
+            let mut artifact = file_conflict_artifact(
+                key,
+                "sqlite_database",
+                path_storage_label,
+                "opaque",
+                change.reason.as_str(),
+                Some(opaque_conflict_message(change).to_string()),
+            );
+            artifact.id = format!("{}:opaque:{}:{}", key, change.reason.as_str(), change.name);
+            artifact.name = Some(change.name.clone());
+            artifact.change = Some(change.change.as_str());
+            artifact.owner = change.owner.clone();
             apply_path_resolution(&mut artifact, path_resolution);
             artifacts.push(artifact);
         }
@@ -843,32 +780,8 @@ pub(super) fn file_conflict_artifact(
         kind,
         reason,
         status: "unresolved",
-        resolution: None,
-        auto_resolvable: None,
-        recommended_result: None,
-        recommended_action: None,
-        table: None,
-        columns: None,
-        rowid: None,
-        ours_rowid: None,
-        theirs_rowid: None,
-        key: None,
-        ours_key: None,
-        theirs_key: None,
-        semantic_key: None,
-        semantic_key_collations: None,
-        cells: Vec::new(),
-        name: None,
-        entry_type: None,
-        column_changes: Vec::new(),
-        change: None,
-        owner: None,
-        ours_op: None,
-        theirs_op: None,
-        base_row: None,
-        ours_row: None,
-        theirs_row: None,
         message,
+        ..Default::default()
     }
 }
 
@@ -985,16 +898,6 @@ pub(super) fn row_change_kind_label(kind: crate::row_merge::RowChangeKind) -> &'
         crate::row_merge::RowChangeKind::Insert => "insert",
         crate::row_merge::RowChangeKind::Delete => "delete",
         crate::row_merge::RowChangeKind::Update => "update",
-    }
-}
-
-pub(super) fn schema_change_kind_label(
-    kind: crate::row_level_diff::SchemaChangeKind,
-) -> &'static str {
-    match kind {
-        crate::row_level_diff::SchemaChangeKind::Added => "added",
-        crate::row_level_diff::SchemaChangeKind::Deleted => "deleted",
-        crate::row_level_diff::SchemaChangeKind::Modified => "modified",
     }
 }
 

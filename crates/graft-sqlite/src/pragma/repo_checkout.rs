@@ -1,6 +1,86 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+const SQLITE_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+static CHECKOUT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn json_checkout_outcome(
+    repo: &Repository,
+    target: String,
+    path: Option<String>,
+    paths: Vec<String>,
+    path_details: Vec<JsonPathDetail>,
+) -> Result<JsonCheckoutOutcome, ErrCtx> {
+    let (current_head, current_branch) = repo_head_and_branch(repo)?;
+    Ok(JsonCheckoutOutcome {
+        operation: "checkout",
+        current_head: current_head.clone(),
+        current_branch: current_branch.clone(),
+        head: current_head,
+        branch: current_branch,
+        target,
+        path,
+        paths,
+        path_details,
+    })
+}
+
+fn sqlite_path_detail(path: impl Into<String>) -> JsonPathDetail {
+    json_path_detail(
+        path.into(),
+        RepoTrackedPathKind::SqliteDatabase,
+        RepoPathStorage::SqliteSnapshot,
+    )
+}
+
+fn artifact_path_detail(path: impl Into<String>, state: &CommitArtifactState) -> JsonPathDetail {
+    json_path_detail(
+        path.into(),
+        artifact_checkout_path_kind(state),
+        artifact_checkout_path_storage(state),
+    )
+}
+
+fn commit_key_path_detail(commit: &graft::repo::CommitObject, key: &str) -> Option<JsonPathDetail> {
+    if commit.files.contains_key(key) {
+        Some(sqlite_path_detail(key))
+    } else {
+        commit
+            .artifacts
+            .get(key)
+            .map(|state| artifact_path_detail(key, state))
+    }
+}
+
+fn ensure_regular_sqlite_file(path: &Path) -> Result<(), ErrCtx> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.file_type().is_file()
+    {
+        return Err(ErrCtx::InvalidCommand(
+            format!(
+                "path `{}` is not a regular SQLite database file",
+                path.display()
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<&Path, ErrCtx> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    Ok(parent)
+}
+
+fn next_temp_path(parent: &Path, prefix: &str) -> PathBuf {
+    let seq = CHECKOUT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{prefix}-{}-{seq}", std::process::id()))
+}
+
 pub(super) fn run_repo_checkout(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
@@ -26,10 +106,9 @@ pub(super) fn run_repo_checkout(
             verify_repo_checkout_plan(runtime, &plan, None)?;
             let previous_files = current_repo_files_for_checkout(&repo)?;
             let previous_artifacts = current_repo_artifacts_for_checkout(&repo)?;
-            let mut _sqlite_replacement_guards =
-                preflight_workspace_checkout(&repo, &plan, &previous_files)?;
+            let mut guards = preflight_workspace_checkout(&repo, &plan, &previous_files)?;
             let id = repo.apply_detach_plan(&rev, &plan)?;
-            release_sqlite_guards_for_filesystem_change(&mut _sqlite_replacement_guards);
+            release_sqlite_guards_for_filesystem_change(&mut guards);
             checkout_repo_plan(
                 runtime,
                 file,
@@ -39,18 +118,7 @@ pub(super) fn run_repo_checkout(
                 &previous_artifacts,
                 None,
             )?;
-            let (current_head, current_branch) = repo_head_and_branch(&repo)?;
-            Ok(JsonCheckoutOutcome {
-                operation: "checkout",
-                current_head: current_head.clone(),
-                current_branch: current_branch.clone(),
-                head: current_head,
-                branch: current_branch,
-                target: id,
-                path: None,
-                paths: Vec::new(),
-                path_details: Vec::new(),
-            })
+            json_checkout_outcome(&repo, id, None, Vec::new(), Vec::new())
         }
         RepoCheckoutSpec::Path { rev, path } => {
             let path = repo_path_arg(&repo, &path)?;
@@ -67,64 +135,40 @@ pub(super) fn checkout_repo_path_from_revision(
     path: &str,
 ) -> Result<JsonCheckoutOutcome, ErrCtx> {
     match checkout_repo_key_from_revision(runtime, file, repo, rev, path) {
-        Ok((target, path_detail)) => {
-            let path = path_detail.path.clone();
-            let (current_head, current_branch) = repo_head_and_branch(repo)?;
-            Ok(JsonCheckoutOutcome {
-                operation: "checkout",
-                current_head: current_head.clone(),
-                current_branch: current_branch.clone(),
-                head: current_head,
-                branch: current_branch,
-                target,
-                path: Some(path),
-                paths: Vec::new(),
-                path_details: vec![path_detail],
-            })
+        Ok((target, detail)) => {
+            let path = detail.path.clone();
+            json_checkout_outcome(repo, target, Some(path), Vec::new(), vec![detail])
         }
         Err(ErrCtx::Repo(graft::repo::RepoErr::PathNotFoundInRevision { .. })) => {
-            let keys = checkout_keys_for_revision_pathspec(repo, rev, path)?;
+            let target = repo.resolve_revision(rev)?;
+            let commit = repo.read_commit(&target)?;
+            let keys = checkout_keys_for_revision_pathspec(repo, &commit, path)?;
             if keys.is_empty() {
                 return Err(ErrCtx::Repo(graft::repo::RepoErr::PathNotFoundInRevision {
                     path: path.to_string(),
                     rev: rev.to_string(),
                 }));
             }
-            let target = repo.resolve_revision(rev)?;
-            let mut checkout_keys = BTreeSet::new();
-            for key in &keys {
-                if revision_has_repo_key(repo, &target, key)? {
-                    checkout_keys.insert(key.clone());
-                }
-            }
+            let checkout_keys: BTreeSet<String> = keys
+                .iter()
+                .filter(|k| commit.files.contains_key(*k) || commit.artifacts.contains_key(*k))
+                .cloned()
+                .collect();
             ensure_checkout_keys_preserve_untracked_paths(runtime, file, repo, &checkout_keys)?;
             let mut checked_out = Vec::with_capacity(keys.len());
             let mut path_details = Vec::with_capacity(keys.len());
             for key in keys {
-                if revision_has_repo_key(repo, &target, &key)? {
-                    let (_, path_detail) =
-                        checkout_repo_key_from_revision(runtime, file, repo, rev, &key)?;
-                    checked_out.push(path_detail.path.clone());
-                    path_details.push(path_detail);
+                let detail = if checkout_keys.contains(&key) {
+                    checkout_repo_key_from_revision(runtime, file, repo, rev, &key)?.1
                 } else {
-                    let path_detail = current_key_path_detail(repo, &key)?;
+                    let detail = current_key_path_detail(repo, &key)?;
                     stage_checkout_deletion_for_key(runtime, file, repo, &key)?;
-                    checked_out.push(path_detail.path.clone());
-                    path_details.push(path_detail);
-                }
+                    detail
+                };
+                checked_out.push(detail.path.clone());
+                path_details.push(detail);
             }
-            let (current_head, current_branch) = repo_head_and_branch(repo)?;
-            Ok(JsonCheckoutOutcome {
-                operation: "checkout",
-                current_head: current_head.clone(),
-                current_branch: current_branch.clone(),
-                head: current_head,
-                branch: current_branch,
-                target,
-                path: None,
-                paths: checked_out,
-                path_details,
-            })
+            json_checkout_outcome(repo, target, None, checked_out, path_details)
         }
         Err(err) => Err(err),
     }
@@ -154,14 +198,7 @@ pub(super) fn checkout_repo_key_from_revision(
                     None,
                 )?;
             }
-            Ok((
-                outcome.target,
-                json_path_detail(
-                    outcome.path,
-                    RepoTrackedPathKind::SqliteDatabase,
-                    RepoPathStorage::SqliteSnapshot,
-                ),
-            ))
+            Ok((outcome.target, sqlite_path_detail(outcome.path)))
         }
         Err(graft::repo::RepoErr::PathNotFoundInRevision { .. }) => {
             let plan = repo.plan_checkout_artifact_key_from_revision(rev, key.to_string())?;
@@ -174,11 +211,7 @@ pub(super) fn checkout_repo_key_from_revision(
             repo.materialize_artifact_key(&outcome.path, &outcome.state)?;
             Ok((
                 outcome.target,
-                json_path_detail(
-                    outcome.path,
-                    artifact_checkout_path_kind(&outcome.state),
-                    artifact_checkout_path_storage(&outcome.state),
-                ),
+                artifact_path_detail(outcome.path, &outcome.state),
             ))
         }
         Err(err) => Err(err.into()),
@@ -217,41 +250,20 @@ pub(super) fn current_key_path_detail(
     key: &str,
 ) -> Result<JsonPathDetail, ErrCtx> {
     if repo.index_files()?.contains_key(key) {
-        return Ok(json_path_detail(
-            key.to_string(),
-            RepoTrackedPathKind::SqliteDatabase,
-            RepoPathStorage::SqliteSnapshot,
-        ));
+        return Ok(sqlite_path_detail(key));
     }
-
     if let Some(state) = repo.index_artifacts()?.get(key) {
-        return Ok(json_path_detail(
-            key.to_string(),
-            artifact_checkout_path_kind(state),
-            artifact_checkout_path_storage(state),
-        ));
+        return Ok(artifact_path_detail(key, state));
     }
     match repo.show_revision("HEAD") {
         Ok(commit) => {
-            if commit.files.contains_key(key) {
-                return Ok(json_path_detail(
-                    key.to_string(),
-                    RepoTrackedPathKind::SqliteDatabase,
-                    RepoPathStorage::SqliteSnapshot,
-                ));
-            }
-            if let Some(state) = commit.artifacts.get(key) {
-                return Ok(json_path_detail(
-                    key.to_string(),
-                    artifact_checkout_path_kind(state),
-                    artifact_checkout_path_storage(state),
-                ));
+            if let Some(detail) = commit_key_path_detail(&commit, key) {
+                return Ok(detail);
             }
         }
         Err(graft::repo::RepoErr::UnbornHead) => {}
         Err(err) => return Err(err.into()),
     }
-
     Ok(json_path_detail(
         key.to_string(),
         RepoTrackedPathKind::BinaryFile,
@@ -259,72 +271,53 @@ pub(super) fn current_key_path_detail(
     ))
 }
 
-pub(super) fn checkout_keys_for_revision_pathspec(
+fn checkout_keys_for_revision_pathspec(
     repo: &Repository,
-    rev: &str,
+    commit: &graft::repo::CommitObject,
     filter: &str,
 ) -> Result<Vec<String>, ErrCtx> {
-    let target = repo.resolve_revision(rev)?;
-    let commit = repo.read_commit(&target)?;
     let mut keys = BTreeSet::new();
     keys.extend(
         commit
             .files
             .keys()
             .chain(commit.artifacts.keys())
-            .filter(|key| repo_key_matches_filter(key, filter))
+            .filter(|k| repo_key_matches_filter(k, filter))
             .cloned(),
     );
     keys.extend(
         repo.index_files()?
             .keys()
             .chain(repo.index_artifacts()?.keys())
-            .filter(|key| repo_key_matches_filter(key, filter))
+            .filter(|k| repo_key_matches_filter(k, filter))
             .cloned(),
     );
     Ok(keys.into_iter().collect())
 }
 
-pub(super) fn revision_has_repo_key(
-    repo: &Repository,
-    target: &str,
-    key: &str,
-) -> Result<bool, ErrCtx> {
-    let commit = repo.read_commit(target)?;
-    Ok(commit.files.contains_key(key) || commit.artifacts.contains_key(key))
-}
-
-pub(super) fn stage_checkout_deletion_for_key(
+fn stage_checkout_deletion_for_key(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
     repo: &Repository,
     key: &str,
 ) -> Result<(), ErrCtx> {
-    let current_key = repo.file_key(&file.tag)?;
-    if key == current_key {
-        if head_has_repo_key(repo, key)? {
-            repo.stage_file_removal_key(key)?;
-        } else if repo.index_has_key(key)? {
-            repo.restore_index_key_from_head(key)?;
-        } else {
-            repo.stage_file_removal_key(key)?;
-        }
+    let is_current = key == repo.file_key(&file.tag)?;
+    if !is_current {
+        remove_materialized_repo_file(repo, key)?;
+    }
+    if !head_has_repo_key(repo, key)? && repo.index_has_key(key)? {
+        repo.restore_index_key_from_head(key)?;
+    } else {
+        repo.stage_file_removal_key(key)?;
+    }
+    if is_current {
         let volume = runtime.volume_open(None, None, None)?;
         file.switch_volume(&volume.vid)?;
-    } else {
-        remove_materialized_repo_file(repo, key)?;
-        if head_has_repo_key(repo, key)? {
-            repo.stage_file_removal_key(key)?;
-        } else if repo.index_has_key(key)? {
-            repo.restore_index_key_from_head(key)?;
-        } else {
-            repo.stage_file_removal_key(key)?;
-        }
     }
     Ok(())
 }
 
-pub(super) fn head_has_repo_key(repo: &Repository, key: &str) -> Result<bool, ErrCtx> {
+fn head_has_repo_key(repo: &Repository, key: &str) -> Result<bool, ErrCtx> {
     match repo.show_revision("HEAD") {
         Ok(commit) => Ok(commit.files.contains_key(key) || commit.artifacts.contains_key(key)),
         Err(graft::repo::RepoErr::UnbornHead) => Ok(false),
@@ -333,28 +326,18 @@ pub(super) fn head_has_repo_key(repo: &Repository, key: &str) -> Result<bool, Er
 }
 
 pub(super) fn format_checkout_outcome(outcome: &JsonCheckoutOutcome) -> String {
+    let short = &outcome.target[..outcome.target.len().min(12)];
     match &outcome.path {
-        Some(path) => format!(
-            "Checked out {} from {}",
-            path,
-            &outcome.target[..outcome.target.len().min(12)]
-        ),
+        Some(path) => format!("Checked out {path} from {short}"),
         None if !outcome.paths.is_empty() => {
-            let mut output = format!(
-                "Checked out {} paths from {}",
-                outcome.paths.len(),
-                &outcome.target[..outcome.target.len().min(12)]
-            );
+            let mut out = format!("Checked out {} paths from {short}", outcome.paths.len());
             for path in &outcome.paths {
-                output.push_str("\n  ");
-                output.push_str(path);
+                out.push_str("\n  ");
+                out.push_str(path);
             }
-            output
+            out
         }
-        None => format!(
-            "HEAD detached at {}",
-            &outcome.target[..outcome.target.len().min(12)]
-        ),
+        None => format!("HEAD detached at {short}"),
     }
 }
 
@@ -367,73 +350,51 @@ pub(super) fn run_repo_reset(
     if !file.is_idle() {
         return pragma_err!("cannot reset while there is an open transaction");
     }
-
     let repo = repo_for_file(file)?;
     let current_state = current_repo_file_state(runtime, file)?;
     let old_head_state = repo.head_file(&file.tag)?;
     let had_staged_changes = repo.has_staged_changes()?;
-    let plan = repo.plan_reset(rev, mode)?;
-    let plan = if matches!(mode, ResetMode::Hard) {
-        let mut plan = plan;
+    let mut plan = repo.plan_reset(rev, mode)?;
+    let is_hard = matches!(mode, ResetMode::Hard);
+
+    let (previous_files, previous_artifacts, reset_paths, mut guards) = if is_hard {
         plan.checkout = prepare_repo_checkout_plan_with_hash_policy(
             runtime,
             &plan.checkout,
             None,
             SnapshotHashPolicy::AllowHydratedMismatch,
         )?;
-        plan
-    } else {
-        plan
-    };
-    if matches!(mode, ResetMode::Hard) {
         verify_repo_checkout_plan(runtime, &plan.checkout, None)?;
-    }
-    let previous_files = if matches!(mode, ResetMode::Hard) {
-        current_repo_files_for_checkout(&repo)?
+        let prev_files = current_repo_files_for_checkout(&repo)?;
+        let prev_artifacts = current_repo_artifacts_for_checkout(&repo)?;
+        let paths = checkout_plan_path_actions(&plan.checkout, &prev_files, &prev_artifacts);
+        let guards = preflight_workspace_checkout(&repo, &plan.checkout, &prev_files)?;
+        (prev_files, prev_artifacts, paths, Some(guards))
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new(), Vec::new(), None)
     };
-    let previous_artifacts = if matches!(mode, ResetMode::Hard) {
-        current_repo_artifacts_for_checkout(&repo)?
-    } else {
-        BTreeMap::new()
-    };
-    let reset_paths = if matches!(mode, ResetMode::Hard) {
-        checkout_plan_path_actions(&plan.checkout, &previous_files, &previous_artifacts)
-    } else {
-        Vec::new()
-    };
-    let mut _sqlite_replacement_guards = matches!(mode, ResetMode::Hard)
-        .then(|| preflight_workspace_checkout(&repo, &plan.checkout, &previous_files))
-        .transpose()?;
-    let outcome = repo.apply_reset_plan(&plan)?;
 
+    let outcome = repo.apply_reset_plan(&plan)?;
     match mode {
         ResetMode::Soft => {
-            if !had_staged_changes && let Some(old_head_state) = &old_head_state {
-                let target_state = repo.head_file(&file.tag)?;
-                if target_state.as_ref() != Some(old_head_state) {
-                    repo.stage_file_state_path(&file.tag, old_head_state.clone())?;
+            if !had_staged_changes && let Some(old_head) = &old_head_state {
+                if repo.head_file(&file.tag)?.as_ref() != Some(old_head) {
+                    repo.stage_file_state_path(&file.tag, old_head.clone())?;
                 }
-            }
-            if !had_staged_changes
-                && old_head_state
-                    .as_ref()
-                    .is_some_and(|old_head_state| &current_state != old_head_state)
-            {
-                repo.mark_dirty_path(&file.tag)?;
+                if &current_state != old_head {
+                    repo.mark_dirty_path(&file.tag)?;
+                }
             }
         }
         ResetMode::Mixed => {
-            let target_state = repo.head_file(&file.tag)?;
-            if target_state.as_ref() == Some(&current_state) {
+            if repo.head_file(&file.tag)?.as_ref() == Some(&current_state) {
                 repo.clear_dirty_path(&file.tag)?;
             } else {
                 repo.mark_dirty_path(&file.tag)?;
             }
         }
         ResetMode::Hard => {
-            if let Some(guards) = _sqlite_replacement_guards.as_mut() {
+            if let Some(guards) = guards.as_mut() {
                 release_sqlite_guards_for_filesystem_change(guards);
             }
             checkout_repo_plan(
@@ -448,14 +409,17 @@ pub(super) fn run_repo_reset(
         }
     }
 
-    let branch = repo.current_branch()?;
-    Ok(RepoResetCommandOutcome { outcome, branch, paths: reset_paths })
+    Ok(RepoResetCommandOutcome {
+        outcome,
+        branch: repo.current_branch()?,
+        paths: reset_paths,
+    })
 }
 
 pub(super) fn checkout_plan_path_actions(
     plan: &CheckoutPlan,
     previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    previous_artifacts: &BTreeMap<String, CommitArtifactState>,
 ) -> Vec<JsonPathAction> {
     let mut paths = BTreeMap::new();
     for path in plan.files.keys() {
@@ -481,32 +445,30 @@ pub(super) fn checkout_plan_path_actions(
         );
     }
     for path in previous_files.keys() {
-        if plan.files.contains_key(path) || plan.artifacts.contains_key(path) {
-            continue;
-        }
-        paths.insert(
-            path.clone(),
-            json_path_action(
+        if !plan.files.contains_key(path) && !plan.artifacts.contains_key(path) {
+            paths.insert(
                 path.clone(),
-                RepoTrackedPathKind::SqliteDatabase,
-                RepoPathStorage::SqliteSnapshot,
-                "removed",
-            ),
-        );
+                json_path_action(
+                    path.clone(),
+                    RepoTrackedPathKind::SqliteDatabase,
+                    RepoPathStorage::SqliteSnapshot,
+                    "removed",
+                ),
+            );
+        }
     }
     for (path, state) in previous_artifacts {
-        if plan.files.contains_key(path) || plan.artifacts.contains_key(path) {
-            continue;
-        }
-        paths.insert(
-            path.clone(),
-            json_path_action(
+        if !plan.files.contains_key(path) && !plan.artifacts.contains_key(path) {
+            paths.insert(
                 path.clone(),
-                artifact_checkout_path_kind(state),
-                artifact_checkout_path_storage(state),
-                "removed",
-            ),
-        );
+                json_path_action(
+                    path.clone(),
+                    artifact_checkout_path_kind(state),
+                    artifact_checkout_path_storage(state),
+                    "removed",
+                ),
+            );
+        }
     }
     paths.into_values().collect()
 }
@@ -516,7 +478,7 @@ pub(super) fn merge_path_actions(
     outcome: &MergeOutcome,
     fast_forward_plan: Option<&CheckoutPlan>,
     previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    previous_artifacts: &BTreeMap<String, CommitArtifactState>,
 ) -> Result<Vec<JsonPathAction>, ErrCtx> {
     let mut paths = BTreeMap::new();
     match outcome {
@@ -532,44 +494,47 @@ pub(super) fn merge_path_actions(
         MergeOutcome::Merged { staged, conflicted, .. } => {
             let materialized = conflicted.is_empty();
             let index = repo.read_index()?;
-            let stage0_entries = index
+            let stage0: BTreeMap<_, _> = index
                 .stage0_entries()
-                .map(|entry| (entry.path.clone(), entry.clone()))
-                .collect::<BTreeMap<_, _>>();
+                .map(|e| (e.path.clone(), e.clone()))
+                .collect();
             for path in staged {
-                let Some(entry) = stage0_entries.get(path) else {
+                let Some(entry) = stage0.get(path) else {
                     continue;
                 };
-                let action = if materialized {
-                    "checked_out"
-                } else {
-                    "staged"
-                };
-                let path_action = if entry.file.is_some() {
-                    json_path_action(
-                        path.clone(),
+                let (kind, storage, action) = if entry.file.is_some() {
+                    (
                         RepoTrackedPathKind::SqliteDatabase,
                         RepoPathStorage::SqliteSnapshot,
-                        action,
+                        if materialized {
+                            "checked_out"
+                        } else {
+                            "staged"
+                        },
                     )
                 } else if let Some(state) = &entry.artifact {
-                    json_path_action(
-                        path.clone(),
+                    (
                         artifact_checkout_path_kind(state),
                         artifact_checkout_path_storage(state),
-                        action,
+                        if materialized {
+                            "checked_out"
+                        } else {
+                            "staged"
+                        },
                     )
                 } else {
                     let (kind, storage) =
                         previous_path_descriptor(path, previous_files, previous_artifacts);
-                    json_path_action(
-                        path.clone(),
+                    (
                         kind,
                         storage,
                         if materialized { "removed" } else { "staged" },
                     )
                 };
-                paths.insert(path.clone(), path_action);
+                paths.insert(
+                    path.clone(),
+                    json_path_action(path.clone(), kind, storage, action),
+                );
             }
             for path in conflicted {
                 paths.insert(
@@ -588,10 +553,10 @@ pub(super) fn merge_path_actions(
     Ok(paths.into_values().collect())
 }
 
-pub(super) fn previous_path_descriptor(
+fn previous_path_descriptor(
     path: &str,
     previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    previous_artifacts: &BTreeMap<String, CommitArtifactState>,
 ) -> (RepoTrackedPathKind, RepoPathStorage) {
     if previous_files.contains_key(path) {
         (
@@ -643,7 +608,7 @@ pub(super) fn checkout_repo_plan(
     repo: &Repository,
     plan: &CheckoutPlan,
     previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    previous_artifacts: &BTreeMap<String, CommitArtifactState>,
     remote: Option<Arc<Remote>>,
 ) -> Result<(), ErrCtx> {
     WorkspaceCheckout::new(runtime, file, repo)?.apply(
@@ -652,24 +617,6 @@ pub(super) fn checkout_repo_plan(
         previous_artifacts,
         remote,
         false,
-    )
-}
-
-pub(super) fn checkout_clean_repo_plan(
-    runtime: &Runtime,
-    file: &mut RepositorySessionContext,
-    repo: &Repository,
-    plan: &CheckoutPlan,
-    previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
-    remote: Option<Arc<Remote>>,
-) -> Result<(), ErrCtx> {
-    WorkspaceCheckout::new(runtime, file, repo)?.apply(
-        plan,
-        previous_files,
-        previous_artifacts,
-        remote,
-        true,
     )
 }
 
@@ -708,7 +655,7 @@ impl<'a> WorkspaceCheckout<'a> {
             &backups,
             clean_previous_worktree,
         ) {
-            Ok(materialized) => materialized,
+            Ok(m) => m,
             Err(err) => {
                 backups.restore();
                 return Err(err);
@@ -723,16 +670,21 @@ impl<'a> WorkspaceCheckout<'a> {
             return Err(err.into());
         }
         if let Err(err) = self.apply_bindings(plan, previous_files, &bindings) {
-            self.rollback_artifacts(plan, previous_files, previous_artifacts);
+            if let Err(rb_err) = self.repo.materialize_artifact_checkout(
+                previous_artifacts,
+                &plan.artifacts,
+                previous_files,
+            ) {
+                tracing::error!("failed to restore workspace artifacts: {rb_err}");
+            }
             self.restore_bindings(&previous_bindings);
             backups.restore();
             return Err(err);
         }
-        for key in workspace_sqlite_keys(plan, previous_files) {
-            // Checkout either materialized the selected snapshot or made the new volume binding
-            // authoritative. A marker retained for non-materializing commits must not make a path
-            // removed by this checkout appear as an untracked worktree file.
-            self.repo.clear_dirty_key(&key)?;
+        let sqlite_keys = workspace_sqlite_keys(plan, previous_files);
+        if !sqlite_keys.is_empty() {
+            self.repo
+                .clear_dirty_keys(sqlite_keys.iter().map(String::as_str))?;
         }
         for (key, state, file_info) in materialized {
             if let Some(hashes) = file_info.page_hashes {
@@ -748,7 +700,6 @@ impl<'a> WorkspaceCheckout<'a> {
                 );
             }
         }
-
         backups.discard();
         Ok(())
     }
@@ -766,10 +717,10 @@ impl<'a> WorkspaceCheckout<'a> {
         let mut materialized = Vec::with_capacity(plan.files.len());
         for (key, state) in &plan.files {
             let destination = self.repo.worktree().join(key);
-            if clean_previous_worktree
+            let file_info = if clean_previous_worktree
                 && let (Some(previous), Some(backup)) =
                     (previous_files.get(key), backups.backup_for(&destination))
-                && let Some(file_info) = try_patch_repo_file_state_from_backup(
+                && let Some(patched) = try_patch_repo_file_state_from_backup(
                     self.runtime,
                     self.repo,
                     key,
@@ -777,13 +728,11 @@ impl<'a> WorkspaceCheckout<'a> {
                     state,
                     backup,
                     &destination,
-                )?
-            {
-                materialized.push((key.clone(), state.clone(), file_info));
-                continue;
-            }
-            let file_info =
-                write_repo_file_state_to_path_for_checkout(self.runtime, state, &destination)?;
+                )? {
+                patched
+            } else {
+                write_repo_file_state_to_path_for_checkout(self.runtime, state, &destination)?
+            };
             materialized.push((key.clone(), state.clone(), file_info));
         }
         Ok(materialized)
@@ -853,21 +802,6 @@ impl<'a> WorkspaceCheckout<'a> {
             }
         }
     }
-
-    fn rollback_artifacts(
-        &self,
-        plan: &CheckoutPlan,
-        previous_files: &BTreeMap<String, CommitFileState>,
-        previous_artifacts: &BTreeMap<String, CommitArtifactState>,
-    ) {
-        if let Err(err) = self.repo.materialize_artifact_checkout(
-            previous_artifacts,
-            &plan.artifacts,
-            previous_files,
-        ) {
-            tracing::error!("failed to restore workspace artifacts: {err}");
-        }
-    }
 }
 
 fn prepare_workspace_bindings(
@@ -908,10 +842,6 @@ pub(super) fn preflight_workspace_checkout(
         let path = repo.worktree().join(&key);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                // Repository state is updated only after this preflight succeeds. Check ordinary
-                // SQLite locks and detach any WAL before the checkout backup can rename the file.
-                // Retain the exclusive transaction until materialization completes so an external
-                // writer cannot enter between this preflight and the destructive operation.
                 guards.push(prepare_sqlite_path_for_replacement(&path)?);
             }
             Ok(_) => {
@@ -968,8 +898,8 @@ impl WorkspacePhysicalBackups {
     fn backup_for(&self, path: &Path) -> Option<&Path> {
         self.entries
             .iter()
-            .find(|(entry_path, _)| entry_path == path)
-            .and_then(|(_, backup)| backup.as_deref())
+            .find(|(p, _)| p == path)
+            .and_then(|(_, b)| b.as_deref())
     }
 
     fn root(&mut self, repo: &Repository) -> Result<PathBuf, ErrCtx> {
@@ -986,8 +916,7 @@ impl WorkspacePhysicalBackups {
     }
 
     fn restore(self) {
-        let Self { root, entries } = self;
-        for (path, backup) in entries.into_iter().rev() {
+        for (path, backup) in self.entries.into_iter().rev() {
             if let Some(backup) = backup {
                 if let Err(err) = std::fs::rename(&backup, &path) {
                     tracing::error!(path = %path.display(), "failed to restore SQLite projection: {err}");
@@ -998,7 +927,7 @@ impl WorkspacePhysicalBackups {
                 tracing::error!(path = %path.display(), "failed to remove new SQLite projection: {err}");
             }
         }
-        Self::remove_root(root.as_deref());
+        Self::remove_root(self.root.as_deref());
     }
 
     fn discard(self) {
@@ -1026,7 +955,7 @@ pub(super) fn current_repo_files_for_checkout(
 
 pub(super) fn current_repo_artifacts_for_checkout(
     repo: &Repository,
-) -> Result<BTreeMap<String, graft::repo::CommitArtifactState>, ErrCtx> {
+) -> Result<BTreeMap<String, CommitArtifactState>, ErrCtx> {
     match repo.index_artifacts() {
         Ok(artifacts) => Ok(artifacts),
         Err(graft::repo::RepoErr::UnresolvedConflicts) => Ok(BTreeMap::new()),
@@ -1052,15 +981,41 @@ pub(super) fn remove_materialized_repo_file(repo: &Repository, key: &str) -> Res
 }
 
 #[derive(Clone)]
-pub(super) enum RestoredRepoPathState {
+enum RestoredRepoPathState {
     File(CommitFileState),
     Artifact(CommitArtifactState),
 }
 
-pub(super) struct RepoRestoreKeyPlan {
+struct RepoRestoreKeyPlan {
     key: String,
     restored: Option<RestoredRepoPathState>,
     path_detail: JsonPathDetail,
+}
+
+fn validate_restore_preconditions(
+    runtime: &Runtime,
+    file: &RepositorySessionContext,
+    repo: &Repository,
+    expected_head: Option<&str>,
+    require_clean: bool,
+) -> Result<(), ErrCtx> {
+    if let Some(expected_head) = expected_head {
+        let current_head = repo.resolve_revision("HEAD")?;
+        if current_head != expected_head {
+            return pragma_err!(format!(
+                "cannot restore because HEAD changed: expected {expected_head}, found {current_head}"
+            ));
+        }
+    }
+    if require_clean && repo_has_work_in_progress_for_file(runtime, file, repo)? {
+        return pragma_err!(
+            "cannot restore because the repository has staged or tracked worktree changes"
+        );
+    }
+    if repo.read_index()?.has_conflicts() {
+        return Err(ErrCtx::Repo(graft::repo::RepoErr::UnresolvedConflicts));
+    }
+    Ok(())
 }
 
 pub(super) fn restore_repo_path(
@@ -1069,81 +1024,242 @@ pub(super) fn restore_repo_path(
     repo: &Repository,
     spec: &RepoRestoreSpec,
 ) -> Result<JsonRestoreOutcome, ErrCtx> {
-    if let Some(expected_head) = &spec.expected_head {
-        let current_head = repo.resolve_revision("HEAD")?;
-        if &current_head != expected_head {
-            return pragma_err!(format!(
-                "cannot restore because HEAD changed: expected {expected_head}, found {current_head}"
-            ));
-        }
-    }
-    if spec.require_clean && repo_has_work_in_progress_for_file(runtime, file, repo)? {
-        return pragma_err!(
-            "cannot restore because the repository has staged or tracked worktree changes"
-        );
-    }
-    if repo.read_index()?.has_conflicts() {
-        return Err(ErrCtx::Repo(graft::repo::RepoErr::UnresolvedConflicts));
-    }
+    validate_restore_preconditions(
+        runtime,
+        file,
+        repo,
+        spec.expected_head.as_deref(),
+        spec.require_clean,
+    )?;
     if spec.all {
-        return restore_repo_staged_all(runtime, file, repo, spec);
+        let status = repo_status_for_file(runtime, file, repo)?;
+        let keys = status
+            .staged_changes
+            .into_iter()
+            .filter(|c| spec.kind.is_none_or(|kind| c.kind == kind))
+            .map(|c| c.path)
+            .collect();
+        return restore_repo_keys(runtime, file, repo, spec, keys);
     }
 
     let path = spec.path.as_deref().ok_or_else(|| {
         ErrCtx::InvalidCommand("restore requires a path unless --staged --all is used".into())
     })?;
     let (key, physical_path) = repo_restore_path_arg(repo, path)?;
-    let is_directory = std::fs::symlink_metadata(&physical_path)
-        .map(|metadata| metadata.file_type().is_dir())
-        .unwrap_or(false);
+    let is_directory =
+        std::fs::symlink_metadata(&physical_path).is_ok_and(|m| m.file_type().is_dir());
     let pathspec_keys = restore_keys_for_pathspec(repo, spec, &key)?;
     let changes_topology = pathspec_keys
         .iter()
-        .any(|candidate| candidate != &key && repo_key_matches_filter(candidate, &key));
+        .any(|c| c != &key && repo_key_matches_filter(c, &key));
     if is_directory || changes_topology {
-        return restore_repo_directory(runtime, file, repo, spec, &key);
+        if pathspec_keys.is_empty() {
+            return Err(ErrCtx::Repo(graft::repo::RepoErr::PathNotTracked(
+                if key.is_empty() { ".".to_string() } else { key },
+            )));
+        }
+        return restore_repo_keys(runtime, file, repo, spec, pathspec_keys);
     }
-
     restore_repo_keys(runtime, file, repo, spec, vec![key])
 }
 
-pub(super) fn restore_repo_staged_all(
+/// Restores an explicit batch of normalized repository-relative paths under one pre-validated
+/// transaction, avoiding repeated index/HEAD/commit reloads and per-path worktree-state writes.
+pub(crate) fn restore_repo_paths_batch(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
-    repo: &Repository,
-    spec: &RepoRestoreSpec,
-) -> Result<JsonRestoreOutcome, ErrCtx> {
-    let status = repo_status_for_file(runtime, file, repo)?;
-    let keys = status
-        .staged_changes
-        .into_iter()
-        .filter(|change| spec.kind.is_none_or(|kind| change.kind == kind))
-        .map(|change| change.path)
-        .collect();
-    restore_repo_keys(runtime, file, repo, spec, keys)
-}
-
-pub(super) fn restore_repo_directory(
-    runtime: &Runtime,
-    file: &mut RepositorySessionContext,
-    repo: &Repository,
-    spec: &RepoRestoreSpec,
-    key: &str,
-) -> Result<JsonRestoreOutcome, ErrCtx> {
-    let keys = restore_keys_for_pathspec(repo, spec, key)?;
-    if keys.is_empty() {
-        return Err(ErrCtx::Repo(graft::repo::RepoErr::PathNotTracked(
-            if key.is_empty() {
-                ".".to_string()
-            } else {
-                key.to_string()
-            },
-        )));
+    paths: &[String],
+    source: Option<&str>,
+    expected_head: Option<&str>,
+    require_clean: bool,
+) -> Result<Vec<(String, serde_json::Value)>, ErrCtx> {
+    if !file.is_idle() {
+        return pragma_err!("cannot restore while there is an open transaction");
     }
-    restore_repo_keys(runtime, file, repo, spec, keys)
+    let repo = repo_for_file(file)?;
+    validate_restore_preconditions(runtime, file, &repo, expected_head, require_clean)?;
+
+    let (current_head, current_branch) = repo_head_and_branch(&repo)?;
+    let current_key = repo.file_key(&file.tag)?;
+    let index_files = repo.index_files()?;
+    let index_artifacts = repo.index_artifacts()?;
+    let (source_files, source_artifacts) = match source {
+        Some(rev) => {
+            let resolved = repo.resolve_revision(rev)?;
+            let commit = repo.read_commit(&resolved)?;
+            (commit.files, commit.artifacts)
+        }
+        None => (index_files.clone(), index_artifacts.clone()),
+    };
+
+    // A path can denote a directory in the source even when it is a file on disk.
+    let index = repo.read_index()?;
+    let path_keys: BTreeSet<&str> = source_files
+        .keys()
+        .chain(source_artifacts.keys())
+        .chain(index_files.keys())
+        .chain(index_artifacts.keys())
+        .map(String::as_str)
+        .chain(index.stage0_entries().map(|entry| entry.path.as_str()))
+        .collect();
+    let mut results = Vec::with_capacity(paths.len());
+    let mut keys_to_clear = Vec::new();
+    let mut keys_to_mark_dirty = Vec::new();
+    let mut keys_to_mark_deleted = Vec::new();
+    let mut pending_materializations: Vec<(String, CommitArtifactState)> = Vec::new();
+
+    let flush_materializations = |repo: &Repository,
+                                  pending: &mut Vec<(String, CommitArtifactState)>|
+     -> Result<(), ErrCtx> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for (path, _) in pending.iter() {
+            prepare_restore_repo_key_target(repo, path)?;
+        }
+        if pending.len() < 16 {
+            for (path, state) in pending.drain(..) {
+                repo.materialize_artifact_key(&path, &state)?;
+            }
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(pending.len());
+        let chunk_size = pending.len().div_ceil(workers);
+        let cancel_ctx = graft::repo::CancellationContext::current();
+        let outcomes: Vec<Result<(), ErrCtx>> = std::thread::scope(|scope| {
+            pending
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let cancel_ctx = cancel_ctx.clone();
+                    scope.spawn(move || {
+                        cancel_ctx.run(|| {
+                            for (path, state) in chunk {
+                                graft::repo::cancellation_checkpoint()?;
+                                repo.materialize_artifact_key(path, state)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().expect("restore artifact worker panicked"))
+                .collect()
+        });
+        pending.clear();
+        for outcome in outcomes {
+            outcome?;
+        }
+        Ok(())
+    };
+
+    let flush_worktree_state = |repo: &Repository,
+                                clear: &mut Vec<String>,
+                                dirty: &mut Vec<String>,
+                                deleted: &mut Vec<String>|
+     -> Result<(), ErrCtx> {
+        let clear_refs: Vec<&str> = clear.iter().map(String::as_str).collect();
+        let dirty_refs: Vec<&str> = dirty.iter().map(String::as_str).collect();
+        let deleted_refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+        repo.update_worktree_state_keys(&clear_refs, &dirty_refs, &deleted_refs)?;
+        clear.clear();
+        dirty.clear();
+        deleted.clear();
+        Ok(())
+    };
+
+    for path in paths {
+        graft::repo::cancellation_checkpoint()?;
+        preflight_restore_repo_key_path(&repo, path, true, &BTreeSet::new(), &BTreeSet::new())?;
+        let prefix = format!("{path}/");
+        let has_descendants = path_keys
+            .range(prefix.as_str()..)
+            .next()
+            .is_some_and(|key| key.starts_with(&prefix));
+        let physical_path = repo.worktree().join(path);
+        let meta = std::fs::symlink_metadata(&physical_path).ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.file_type().is_dir());
+        let is_regular_file = meta.as_ref().is_some_and(|m| m.file_type().is_file());
+        let is_sqlite = source_files.contains_key(path)
+            || index_files.contains_key(path)
+            || (is_regular_file && is_sqlite_database_path(&physical_path)?);
+        let target_artifact = source_artifacts.get(path);
+        let detail_state = target_artifact.or_else(|| index_artifacts.get(path));
+
+        if !has_descendants
+            && !is_dir
+            && !is_sqlite
+            && path != &current_key
+            && let Some(detail_state) = detail_state
+        {
+            if let Some(state) = target_artifact {
+                pending_materializations.push((path.clone(), state.clone()));
+            } else {
+                flush_materializations(&repo, &mut pending_materializations)?;
+                remove_materialized_repo_file(&repo, path)?;
+            }
+            if target_artifact == index_artifacts.get(path) {
+                keys_to_clear.push(path.clone());
+            } else if target_artifact.is_none() {
+                keys_to_mark_deleted.push(path.clone());
+            } else {
+                keys_to_mark_dirty.push(path.clone());
+            }
+            let outcome = JsonRestoreOutcome {
+                operation: "restore",
+                current_head: current_head.clone(),
+                current_branch: current_branch.clone(),
+                source: source.map(str::to_string),
+                staged: false,
+                all: false,
+                kind: None,
+                path: Some(path.clone()),
+                paths: Vec::new(),
+                path_details: vec![artifact_path_detail(path.clone(), detail_state)],
+            };
+            let value = serde_json::to_value(&outcome)
+                .map_err(|e| ErrCtx::InvalidCommand(e.to_string().into()))?;
+            results.push((path.clone(), value));
+            continue;
+        }
+
+        flush_materializations(&repo, &mut pending_materializations)?;
+        flush_worktree_state(
+            &repo,
+            &mut keys_to_clear,
+            &mut keys_to_mark_dirty,
+            &mut keys_to_mark_deleted,
+        )?;
+        let spec = RepoRestoreSpec {
+            staged: false,
+            all: false,
+            source: source.map(str::to_string),
+            expected_head: None,
+            require_clean: false,
+            kind: None,
+            path: Some(PathBuf::from(path)),
+        };
+        let outcome = restore_repo_path(runtime, file, &repo, &spec)?;
+        let value = serde_json::to_value(&outcome)
+            .map_err(|e| ErrCtx::InvalidCommand(e.to_string().into()))?;
+        results.push((path.clone(), value));
+    }
+
+    flush_materializations(&repo, &mut pending_materializations)?;
+    flush_worktree_state(
+        &repo,
+        &mut keys_to_clear,
+        &mut keys_to_mark_dirty,
+        &mut keys_to_mark_deleted,
+    )?;
+    Ok(results)
 }
 
-pub(super) fn restore_repo_keys(
+fn restore_repo_keys(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
     repo: &Repository,
@@ -1158,65 +1274,86 @@ pub(super) fn restore_repo_keys(
         let mut restored = Vec::with_capacity(keys.len());
         for key in keys {
             graft::repo::cancellation_checkpoint()?;
-            restored.push(restore_repo_key(runtime, file, repo, spec, &key)?);
+            let detail = restore_key_path_detail(repo, spec, &key)?;
+            if let Some(source) = &spec.source {
+                repo.restore_index_key_from_revision(source, &key)?;
+            } else {
+                repo.restore_index_key_from_head(&key)?;
+            }
+            update_worktree_state_after_index_restore_key(runtime, file, repo, &key)?;
+            restored.push(detail);
         }
         return json_restore_outcome(repo, spec, restored);
     }
 
     let plan = plan_restore_repo_keys(repo, spec, keys)?;
     preflight_restore_repo_keys(runtime, file, repo, &plan)?;
-    // Individual replacements are atomic, but filesystems do not provide a cross-path
-    // transaction. A new OS I/O error during apply can therefore leave a restored prefix.
-    let mut deletions = plan
-        .iter()
-        .filter(|entry| entry.restored.is_none())
-        .collect::<Vec<_>>();
-    deletions.sort_by(|left, right| {
-        restore_key_depth(&right.key)
-            .cmp(&restore_key_depth(&left.key))
-            .then_with(|| left.key.cmp(&right.key))
+    let mut deletions: Vec<_> = plan.iter().filter(|e| e.restored.is_none()).collect();
+    deletions.sort_by(|l, r| {
+        restore_key_depth(&r.key)
+            .cmp(&restore_key_depth(&l.key))
+            .then_with(|| l.key.cmp(&r.key))
     });
     for entry in deletions {
         graft::repo::cancellation_checkpoint()?;
-        apply_restored_repo_key(runtime, file, repo, &entry.key, entry.restored.as_ref())?;
+        apply_restored_repo_key(runtime, file, repo, &entry.key, None)?;
     }
-    let mut restorations = plan
-        .iter()
-        .filter(|entry| entry.restored.is_some())
-        .collect::<Vec<_>>();
-    restorations.sort_by(|left, right| {
-        restore_key_depth(&left.key)
-            .cmp(&restore_key_depth(&right.key))
-            .then_with(|| left.key.cmp(&right.key))
+    let mut restorations: Vec<_> = plan.iter().filter(|e| e.restored.is_some()).collect();
+    restorations.sort_by(|l, r| {
+        restore_key_depth(&l.key)
+            .cmp(&restore_key_depth(&r.key))
+            .then_with(|| l.key.cmp(&r.key))
     });
     for entry in restorations {
         graft::repo::cancellation_checkpoint()?;
         prepare_restore_repo_key_target(repo, &entry.key)?;
         apply_restored_repo_key(runtime, file, repo, &entry.key, entry.restored.as_ref())?;
     }
+    let index_files = repo.index_files()?;
+    let index_artifacts = repo.index_artifacts()?;
+    let (mut clear, mut dirty, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
     for entry in &plan {
         graft::repo::cancellation_checkpoint()?;
-        update_restored_worktree_state_key(runtime, repo, &entry.key, entry.restored.as_ref())?;
+        let matches_index = match (
+            entry.restored.as_ref(),
+            index_files.get(&entry.key),
+            index_artifacts.get(&entry.key),
+        ) {
+            (Some(RestoredRepoPathState::File(r)), Some(idx), None) => {
+                repo_file_state_content_eq(runtime, r, idx)?
+            }
+            (Some(RestoredRepoPathState::Artifact(r)), None, Some(idx)) => r == idx,
+            (None, None, None) => true,
+            _ => false,
+        };
+        if matches_index {
+            clear.push(entry.key.as_str());
+        } else if entry.restored.is_none() {
+            deleted.push(entry.key.as_str());
+        } else {
+            dirty.push(entry.key.as_str());
+        }
     }
+    repo.update_worktree_state_keys(&clear, &dirty, &deleted)?;
     json_restore_outcome(
         repo,
         spec,
-        plan.into_iter().map(|entry| entry.path_detail).collect(),
+        plan.into_iter().map(|e| e.path_detail).collect(),
     )
 }
 
-pub(super) fn plan_restore_repo_keys(
+fn plan_restore_repo_keys(
     repo: &Repository,
     spec: &RepoRestoreSpec,
     keys: Vec<String>,
 ) -> Result<Vec<RepoRestoreKeyPlan>, ErrCtx> {
     let index_files = repo.index_files()?;
     let index_artifacts = repo.index_artifacts()?;
-    let index_keys = repo
+    let index_keys: BTreeSet<String> = repo
         .read_index()?
         .stage0_entries()
-        .map(|entry| entry.path.clone())
-        .collect::<BTreeSet<_>>();
+        .map(|e| e.path.clone())
+        .collect();
     let (source_files, source_artifacts) = if let Some(source) = &spec.source {
         let commit = repo.show_revision(source)?;
         (commit.files, commit.artifacts)
@@ -1228,13 +1365,13 @@ pub(super) fn plan_restore_repo_keys(
         Err(graft::repo::RepoErr::UnbornHead) => (BTreeMap::new(), BTreeMap::new()),
         Err(err) => return Err(err.into()),
     };
-    let plan_keys = keys.iter().cloned().collect::<BTreeSet<_>>();
-    let restored_keys = source_files
+    let plan_keys: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+    let restored_keys: BTreeSet<String> = source_files
         .keys()
         .chain(source_artifacts.keys())
-        .filter(|key| plan_keys.contains(*key))
+        .filter(|k| plan_keys.contains(k.as_str()))
         .cloned()
-        .collect::<BTreeSet<_>>();
+        .collect();
     validate_restore_plan_path_conflicts(&restored_keys)?;
 
     keys.into_iter()
@@ -1249,22 +1386,25 @@ pub(super) fn plan_restore_repo_keys(
                         .cloned()
                         .map(RestoredRepoPathState::Artifact)
                 });
-            if restored.is_none()
-                && !can_plan_restore_deletion(
-                    spec,
-                    &key,
-                    &index_files,
-                    &index_artifacts,
-                    &index_keys,
-                    &head_files,
-                    &head_artifacts,
-                )
-            {
+            let can_delete = if spec.source.is_none() {
+                index_keys.contains(&key)
+            } else {
+                index_files.contains_key(&key)
+                    || index_artifacts.contains_key(&key)
+                    || index_keys.contains(&key)
+                    || head_files.contains_key(&key)
+                    || head_artifacts.contains_key(&key)
+            };
+            if restored.is_none() && !can_delete {
                 return Err(ErrCtx::InvalidCommand(
                     format!("path `{key}` is not tracked").into(),
                 ));
             }
-            let path_detail = restored_repo_path_detail(repo, &key, restored.as_ref())?;
+            let path_detail = match restored.as_ref() {
+                Some(RestoredRepoPathState::File(_)) => sqlite_path_detail(&key),
+                Some(RestoredRepoPathState::Artifact(s)) => artifact_path_detail(&key, s),
+                None => current_key_path_detail(repo, &key)?,
+            };
             Ok(RepoRestoreKeyPlan { key, restored, path_detail })
         })
         .collect()
@@ -1276,7 +1416,7 @@ pub(super) fn validate_restore_plan_path_conflicts(
     for parent in restored_keys {
         if let Some(descendant) = restored_keys
             .iter()
-            .find(|key| *key != parent && repo_key_matches_filter(key, parent))
+            .find(|k| *k != parent && repo_key_matches_filter(k, parent))
         {
             return pragma_err!(format!(
                 "cannot restore file `{parent}` together with descendant `{descendant}`"
@@ -1286,73 +1426,57 @@ pub(super) fn validate_restore_plan_path_conflicts(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn can_plan_restore_deletion(
-    spec: &RepoRestoreSpec,
-    key: &str,
-    index_files: &BTreeMap<String, CommitFileState>,
-    index_artifacts: &BTreeMap<String, CommitArtifactState>,
-    index_keys: &BTreeSet<String>,
-    head_files: &BTreeMap<String, CommitFileState>,
-    head_artifacts: &BTreeMap<String, CommitArtifactState>,
-) -> bool {
-    if spec.source.is_none() {
-        return index_keys.contains(key);
-    }
-    index_files.contains_key(key)
-        || index_artifacts.contains_key(key)
-        || index_keys.contains(key)
-        || head_files.contains_key(key)
-        || head_artifacts.contains_key(key)
-}
-
-pub(super) fn preflight_restore_repo_keys(
+fn preflight_restore_repo_keys(
     runtime: &Runtime,
     file: &RepositorySessionContext,
     repo: &Repository,
     plan: &[RepoRestoreKeyPlan],
 ) -> Result<(), ErrCtx> {
-    let planned_deletions = plan
+    let planned_deletions: BTreeSet<String> = plan
         .iter()
-        .filter(|entry| entry.restored.is_none())
-        .map(|entry| entry.key.clone())
-        .collect::<BTreeSet<_>>();
-    let restored_keys = plan
+        .filter(|e| e.restored.is_none())
+        .map(|e| e.key.clone())
+        .collect();
+    let restored_keys: BTreeSet<String> = plan
         .iter()
-        .filter(|entry| entry.restored.is_some())
-        .map(|entry| entry.key.clone())
-        .collect::<BTreeSet<_>>();
+        .filter(|e| e.restored.is_some())
+        .map(|e| e.key.clone())
+        .collect();
     for entry in plan {
-        preflight_restore_repo_key_path(repo, entry, &planned_deletions, &restored_keys)?;
+        preflight_restore_repo_key_path(
+            repo,
+            &entry.key,
+            entry.restored.is_some(),
+            &planned_deletions,
+            &restored_keys,
+        )?;
     }
-    ensure_restore_keys_preserve_untracked_paths(file, repo, plan)?;
+    ensure_restore_keys_preserve_untracked_paths(file, repo, plan, &planned_deletions)?;
     for entry in plan {
         match &entry.restored {
             Some(RestoredRepoPathState::File(state)) => {
                 hydrate_repo_file_state(runtime, state, None)?;
             }
-            Some(RestoredRepoPathState::Artifact(state)) => {
-                repo.verify_artifact_state(state)?;
-            }
+            Some(RestoredRepoPathState::Artifact(state)) => repo.verify_artifact_state(state)?,
             None => {}
         }
     }
     Ok(())
 }
 
-pub(super) fn preflight_restore_repo_key_path(
+fn preflight_restore_repo_key_path(
     repo: &Repository,
-    entry: &RepoRestoreKeyPlan,
+    key: &str,
+    restoring: bool,
     planned_deletions: &BTreeSet<String>,
     restored_keys: &BTreeSet<String>,
 ) -> Result<(), ErrCtx> {
-    let key = &entry.key;
     graft::repo::validate_repo_path_identity(key)?;
-    let components = Path::new(key).components().collect::<Vec<_>>();
+    let components: Vec<_> = Path::new(key).components().collect();
     if components.is_empty()
         || components
             .iter()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
         return pragma_err!(format!("path `{key}` is not a valid repository file path"));
     }
@@ -1362,19 +1486,18 @@ pub(super) fn preflight_restore_repo_key_path(
         physical_path.push(component.as_os_str());
         let is_target = index + 1 == components.len();
         match std::fs::symlink_metadata(&physical_path) {
-            Ok(metadata) if is_target && metadata.file_type().is_file() => {}
-            Ok(metadata)
-                if is_target && metadata.file_type().is_dir() && entry.restored.is_some() => {}
-            Ok(metadata)
+            Ok(m) if is_target && m.file_type().is_file() => {}
+            Ok(m)
                 if is_target
-                    && metadata.file_type().is_dir()
-                    && restored_keys
-                        .iter()
-                        .any(|restored| repo_key_matches_filter(restored, key)) => {}
-            Ok(metadata) if !is_target && metadata.file_type().is_dir() => {}
-            Ok(metadata)
+                    && m.file_type().is_dir()
+                    && (restoring
+                        || restored_keys
+                            .iter()
+                            .any(|r| repo_key_matches_filter(r, key))) => {}
+            Ok(m) if !is_target && m.file_type().is_dir() => {}
+            Ok(m)
                 if !is_target
-                    && metadata.file_type().is_file()
+                    && m.file_type().is_file()
                     && planned_deletions.contains(
                         &key.split('/').take(index + 1).collect::<Vec<_>>().join("/"),
                     ) =>
@@ -1400,40 +1523,36 @@ pub(super) fn preflight_restore_repo_key_path(
     Ok(())
 }
 
-pub(super) fn ensure_restore_keys_preserve_untracked_paths(
+fn ensure_restore_keys_preserve_untracked_paths(
     file: &RepositorySessionContext,
     repo: &Repository,
     plan: &[RepoRestoreKeyPlan],
+    planned_deletions: &BTreeSet<String>,
 ) -> Result<(), ErrCtx> {
-    let tracked = repo
+    let tracked: BTreeSet<String> = repo
         .index_files()?
         .into_keys()
         .chain(repo.index_artifacts()?.into_keys())
-        .collect::<BTreeSet<_>>();
+        .collect();
     let current_key = repo.file_key(&file.tag)?;
-    let mut overwritten = plan
+    let mut overwritten: BTreeSet<String> = plan
         .iter()
-        .filter(|entry| {
-            entry.key != current_key
-                && !tracked.contains(&entry.key)
-                && std::fs::symlink_metadata(repo.worktree().join(&entry.key))
-                    .is_ok_and(|metadata| metadata.file_type().is_file())
+        .filter(|e| {
+            e.key != current_key
+                && !tracked.contains(&e.key)
+                && std::fs::symlink_metadata(repo.worktree().join(&e.key))
+                    .is_ok_and(|m| m.file_type().is_file())
         })
-        .map(|entry| entry.key.clone())
-        .collect::<BTreeSet<_>>();
-    let planned_deletions = plan
-        .iter()
-        .filter(|entry| entry.restored.is_none())
-        .map(|entry| entry.key.clone())
-        .collect::<BTreeSet<_>>();
-    for entry in plan.iter().filter(|entry| entry.restored.is_some()) {
+        .map(|e| e.key.clone())
+        .collect();
+    for entry in plan.iter().filter(|e| e.restored.is_some()) {
         let path = repo.worktree().join(&entry.key);
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
             collect_restore_directory_collisions(
                 repo,
                 &path,
                 &tracked,
-                &planned_deletions,
+                planned_deletions,
                 &current_key,
                 &mut overwritten,
             )?;
@@ -1448,7 +1567,7 @@ pub(super) fn ensure_restore_keys_preserve_untracked_paths(
     ))
 }
 
-pub(super) fn collect_restore_directory_collisions(
+fn collect_restore_directory_collisions(
     repo: &Repository,
     directory: &Path,
     tracked: &BTreeSet<String>,
@@ -1457,8 +1576,7 @@ pub(super) fn collect_restore_directory_collisions(
     collisions: &mut BTreeSet<String>,
 ) -> Result<(), ErrCtx> {
     for child in std::fs::read_dir(directory)? {
-        let child = child?;
-        let path = child.path();
+        let path = child?.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         let relative = path.strip_prefix(repo.worktree()).map_err(|_| {
             graft::repo::RepoErr::PathOutsideWorktree {
@@ -1490,24 +1608,22 @@ pub(super) fn collect_restore_directory_collisions(
     Ok(())
 }
 
-pub(super) fn restore_key_depth(key: &str) -> usize {
+fn restore_key_depth(key: &str) -> usize {
     Path::new(key).components().count()
 }
 
-pub(super) fn prepare_restore_repo_key_target(repo: &Repository, key: &str) -> Result<(), ErrCtx> {
+fn prepare_restore_repo_key_target(repo: &Repository, key: &str) -> Result<(), ErrCtx> {
     let path = repo.worktree().join(key);
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
         remove_empty_restore_directory(&path)?;
     }
     Ok(())
 }
 
-pub(super) fn remove_empty_restore_directory(directory: &Path) -> Result<(), ErrCtx> {
+fn remove_empty_restore_directory(directory: &Path) -> Result<(), ErrCtx> {
     for child in std::fs::read_dir(directory)? {
-        let child = child?;
-        let path = child.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if !metadata.file_type().is_dir() {
+        let path = child?.path();
+        if !std::fs::symlink_metadata(&path)?.file_type().is_dir() {
             return pragma_err!(format!(
                 "cannot replace directory `{}` because it is not empty",
                 directory.display()
@@ -1519,109 +1635,51 @@ pub(super) fn remove_empty_restore_directory(directory: &Path) -> Result<(), Err
     Ok(())
 }
 
-pub(super) fn apply_restored_repo_key(
+fn apply_restored_repo_key(
     runtime: &Runtime,
     file: &mut RepositorySessionContext,
     repo: &Repository,
     key: &str,
     restored: Option<&RestoredRepoPathState>,
 ) -> Result<(), ErrCtx> {
-    let current_key = repo.file_key(&file.tag)?;
-    if key == current_key {
-        if let Some(RestoredRepoPathState::File(state)) = restored {
+    let is_current = key == repo.file_key(&file.tag)?;
+    match (is_current, restored) {
+        (true, Some(RestoredRepoPathState::File(state))) => {
             checkout_repo_file_state(runtime, file, state, None)?;
-        } else if let Some(RestoredRepoPathState::Artifact(state)) = restored {
+        }
+        (true, Some(RestoredRepoPathState::Artifact(state))) => {
             let volume = runtime.volume_open(None, None, None)?;
             file.switch_volume(&volume.vid)?;
             repo.materialize_artifact_key(key, state)?;
-        } else {
+        }
+        (true, None) => {
             let volume = runtime.volume_open(None, None, None)?;
             file.switch_volume(&volume.vid)?;
         }
-    } else if let Some(RestoredRepoPathState::File(state)) = restored {
-        checkout_repo_file_state_to_key(runtime, repo, key, state, None)?;
-    } else if let Some(RestoredRepoPathState::Artifact(state)) = restored {
-        repo.materialize_artifact_key(key, state)?;
-    } else {
-        let path = repo.worktree().join(key);
-        if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            remove_materialized_repo_file(repo, key)?;
+        (false, Some(RestoredRepoPathState::File(state))) => {
+            checkout_repo_file_state_to_key(runtime, repo, key, state, None)?;
+        }
+        (false, Some(RestoredRepoPathState::Artifact(state))) => {
+            repo.materialize_artifact_key(key, state)?;
+        }
+        (false, None) => {
+            let path = repo.worktree().join(key);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                remove_materialized_repo_file(repo, key)?;
+            }
         }
     }
     Ok(())
 }
 
-pub(super) fn restore_repo_key(
-    runtime: &Runtime,
-    file: &mut RepositorySessionContext,
-    repo: &Repository,
-    spec: &RepoRestoreSpec,
-    key: &str,
-) -> Result<JsonPathDetail, ErrCtx> {
-    if spec.staged {
-        let restored = restore_key_path_detail(repo, spec, key)?;
-        if let Some(source) = &spec.source {
-            repo.restore_index_key_from_revision(source, key)?;
-        } else {
-            repo.restore_index_key_from_head(key)?;
-        }
-        update_worktree_state_after_index_restore_key(runtime, file, repo, key)?;
-        return Ok(restored);
-    }
-
-    let restored = if let Some(source) = &spec.source {
-        let source_commit = repo.show_revision(source)?;
-        if let Some(state) = source_commit.files.get(key).cloned() {
-            Some(RestoredRepoPathState::File(state))
-        } else {
-            source_commit
-                .artifacts
-                .get(key)
-                .cloned()
-                .map(RestoredRepoPathState::Artifact)
-        }
-    } else if let Some(state) = repo.index_files()?.get(key).cloned() {
-        Some(RestoredRepoPathState::File(state))
-    } else {
-        repo.index_artifacts()?
-            .get(key)
-            .cloned()
-            .map(RestoredRepoPathState::Artifact)
-    };
-
-    if restored.is_none() {
-        let can_restore_deletion = if spec.source.is_some() {
-            repo.index_files()?.contains_key(key)
-                || repo.index_artifacts()?.contains_key(key)
-                || repo.index_has_key(key)?
-                || head_has_repo_key(repo, key)?
-        } else {
-            repo.index_has_key(key)?
-        };
-        if !can_restore_deletion {
-            return Err(ErrCtx::InvalidCommand(
-                format!("path `{key}` is not tracked").into(),
-            ));
-        }
-    }
-
-    let path_detail = restored_repo_path_detail(repo, key, restored.as_ref())?;
-    apply_restored_repo_key(runtime, file, repo, key, restored.as_ref())?;
-    update_restored_worktree_state_key(runtime, repo, key, restored.as_ref())?;
-    Ok(path_detail)
-}
-
-pub(super) fn json_restore_outcome(
+fn json_restore_outcome(
     repo: &Repository,
     spec: &RepoRestoreSpec,
     path_details: Vec<JsonPathDetail>,
 ) -> Result<JsonRestoreOutcome, ErrCtx> {
-    let paths = path_details
-        .iter()
-        .map(|path| path.path.clone())
-        .collect::<Vec<_>>();
+    let paths: Vec<String> = path_details.iter().map(|p| p.path.clone()).collect();
     let path = match paths.as_slice() {
-        [path] => Some(path.clone()),
+        [p] => Some(p.clone()),
         _ => None,
     };
     let (current_head, current_branch) = repo_head_and_branch(repo)?;
@@ -1651,126 +1709,75 @@ pub(super) fn format_restore_outcome(outcome: &JsonRestoreOutcome) -> String {
             outcome
                 .path_details
                 .iter()
-                .map(|path| path.path.clone())
+                .map(|p| p.path.clone())
                 .collect(),
         ),
     };
     format!("Restored {restored}")
 }
 
-pub(super) fn restored_repo_path_detail(
-    repo: &Repository,
-    key: &str,
-    restored: Option<&RestoredRepoPathState>,
-) -> Result<JsonPathDetail, ErrCtx> {
-    match restored {
-        Some(RestoredRepoPathState::File(_)) => Ok(json_path_detail(
-            key.to_string(),
-            RepoTrackedPathKind::SqliteDatabase,
-            RepoPathStorage::SqliteSnapshot,
-        )),
-        Some(RestoredRepoPathState::Artifact(state)) => Ok(json_path_detail(
-            key.to_string(),
-            artifact_checkout_path_kind(state),
-            artifact_checkout_path_storage(state),
-        )),
-        None => current_key_path_detail(repo, key),
-    }
-}
-
-pub(super) fn restore_key_path_detail(
+fn restore_key_path_detail(
     repo: &Repository,
     spec: &RepoRestoreSpec,
     key: &str,
 ) -> Result<JsonPathDetail, ErrCtx> {
     if let Some(source) = &spec.source {
-        let source_commit = repo.show_revision(source)?;
-        if source_commit.files.contains_key(key) {
-            return Ok(json_path_detail(
-                key.to_string(),
-                RepoTrackedPathKind::SqliteDatabase,
-                RepoPathStorage::SqliteSnapshot,
-            ));
-        }
-        if let Some(state) = source_commit.artifacts.get(key) {
-            return Ok(json_path_detail(
-                key.to_string(),
-                artifact_checkout_path_kind(state),
-                artifact_checkout_path_storage(state),
-            ));
+        let commit = repo.show_revision(source)?;
+        if let Some(detail) = commit_key_path_detail(&commit, key) {
+            return Ok(detail);
         }
         return current_key_path_detail(repo, key);
     }
-
     if spec.staged {
         match repo.show_revision("HEAD") {
             Ok(head) => {
-                if head.files.contains_key(key) {
-                    return Ok(json_path_detail(
-                        key.to_string(),
-                        RepoTrackedPathKind::SqliteDatabase,
-                        RepoPathStorage::SqliteSnapshot,
-                    ));
-                }
-                if let Some(state) = head.artifacts.get(key) {
-                    return Ok(json_path_detail(
-                        key.to_string(),
-                        artifact_checkout_path_kind(state),
-                        artifact_checkout_path_storage(state),
-                    ));
+                if let Some(detail) = commit_key_path_detail(&head, key) {
+                    return Ok(detail);
                 }
             }
             Err(graft::repo::RepoErr::UnbornHead) => {}
             Err(err) => return Err(err.into()),
         }
     }
-
     current_key_path_detail(repo, key)
 }
 
-pub(super) fn restore_keys_for_pathspec(
+fn restore_keys_for_pathspec(
     repo: &Repository,
     spec: &RepoRestoreSpec,
     filter: &str,
 ) -> Result<Vec<String>, ErrCtx> {
     let mut keys = BTreeSet::new();
-
-    if let Some(source) = &spec.source {
-        let source_commit = repo.show_revision(source)?;
+    let extra_commit = if let Some(source) = &spec.source {
+        Some(repo.show_revision(source)?)
+    } else if spec.staged {
+        repo.show_revision("HEAD").ok()
+    } else {
+        None
+    };
+    if let Some(commit) = extra_commit {
         keys.extend(
-            source_commit
+            commit
                 .files
                 .keys()
-                .chain(source_commit.artifacts.keys())
-                .filter(|key| repo_key_matches_filter(key, filter))
-                .cloned(),
-        );
-    } else if spec.staged
-        && let Ok(head) = repo.show_revision("HEAD")
-    {
-        keys.extend(
-            head.files
-                .keys()
-                .chain(head.artifacts.keys())
-                .filter(|key| repo_key_matches_filter(key, filter))
+                .chain(commit.artifacts.keys())
+                .filter(|k| repo_key_matches_filter(k, filter))
                 .cloned(),
         );
     }
-
     keys.extend(
         repo.index_files()?
             .keys()
             .chain(repo.index_artifacts()?.keys())
-            .filter(|key| repo_key_matches_filter(key, filter))
+            .filter(|k| repo_key_matches_filter(k, filter))
             .cloned(),
     );
     keys.extend(
         repo.read_index()?
             .stage0_entries()
-            .filter(|entry| repo_key_matches_filter(&entry.path, filter))
-            .map(|entry| entry.path.clone()),
+            .filter(|e| repo_key_matches_filter(&e.path, filter))
+            .map(|e| e.path.clone()),
     );
-
     Ok(keys.into_iter().collect())
 }
 
@@ -1778,12 +1785,12 @@ pub(super) fn format_repo_path_list(count: usize, paths: Vec<String>) -> String 
     match paths.as_slice() {
         [path] => path.clone(),
         _ => {
-            let mut output = format!("{count} paths");
+            let mut out = format!("{count} paths");
             for path in paths {
-                output.push_str("\n  ");
-                output.push_str(&path);
+                out.push_str("\n  ");
+                out.push_str(&path);
             }
-            output
+            out
         }
     }
 }
@@ -1796,7 +1803,6 @@ pub(crate) fn export_repo_path(
 ) -> Result<String, ErrCtx> {
     let path = spec.path.as_deref().unwrap_or_else(|| Path::new(&file.tag));
     let (key, physical_path) = repo_physical_path_arg(repo, path)?;
-
     if let Some(source) = &spec.source {
         let state = repo
             .file_from_revision(source, &physical_path)?
@@ -1805,24 +1811,14 @@ pub(crate) fn export_repo_path(
         write_repo_file_state_to_path(runtime, &state, &spec.output)?;
         return Ok(key);
     }
-
-    let current_key = repo.file_key(&file.tag)?;
-    if key == current_key {
-        let reader = file.reader()?;
-        write_volume_reader_to_path(&reader, &spec.output)?;
+    if key == repo.file_key(&file.tag)? {
+        write_volume_reader_to_path(&file.reader()?, &spec.output)?;
         return Ok(key);
     }
-
-    // The default worktree is now a physical SQLite file. Export it through the same online
-    // backup boundary used by `add` so a committed WAL is included and the output is a standalone
-    // rollback-journal database. This also avoids treating the CLI's control session as a VFS
-    // Volume binding.
     if physical_path.exists() && is_sqlite_database_path(&physical_path)? {
-        let reader = PhysicalSqliteReader::open(&physical_path)?;
-        write_volume_reader_to_path(&reader, &spec.output)?;
+        write_volume_reader_to_path(&PhysicalSqliteReader::open(&physical_path)?, &spec.output)?;
         return Ok(key);
     }
-
     Err(ErrCtx::InvalidCommand(
         format!(
             "worktree database `{key}` does not exist; pass --source to export a repository revision"
@@ -1831,7 +1827,7 @@ pub(crate) fn export_repo_path(
     ))
 }
 
-pub(super) fn update_worktree_state_after_index_restore_key(
+fn update_worktree_state_after_index_restore_key(
     runtime: &Runtime,
     file: &RepositorySessionContext,
     repo: &Repository,
@@ -1841,44 +1837,13 @@ pub(super) fn update_worktree_state_after_index_restore_key(
         repo.clear_dirty_key(key)?;
         return Ok(());
     }
-
     let worktree_state = current_repo_file_state(runtime, file)?;
-    let index_state = repo.index_files()?.get(key).cloned();
-    let matches_index = match index_state.as_ref() {
+    let matches_index = match repo.index_files()?.get(key) {
         Some(index_state) => repo_file_state_content_eq(runtime, &worktree_state, index_state)?,
         None => false,
     };
     if matches_index {
         repo.clear_dirty_key(key)?;
-    } else {
-        repo.mark_dirty_key(key.to_string())?;
-    }
-    Ok(())
-}
-
-pub(super) fn update_restored_worktree_state_key(
-    runtime: &Runtime,
-    repo: &Repository,
-    key: &str,
-    restored: Option<&RestoredRepoPathState>,
-) -> Result<(), ErrCtx> {
-    let index_state = repo.index_files()?.get(key).cloned();
-    let index_artifact = repo.index_artifacts()?.get(key).cloned();
-    let matches_index = match (restored, index_state.as_ref(), index_artifact.as_ref()) {
-        (Some(RestoredRepoPathState::File(restored)), Some(index_state), None) => {
-            repo_file_state_content_eq(runtime, restored, index_state)?
-        }
-        (Some(RestoredRepoPathState::Artifact(restored)), None, Some(index_artifact)) => {
-            restored == index_artifact
-        }
-        (None, None, None) => true,
-        _ => false,
-    };
-
-    if matches_index {
-        repo.clear_dirty_key(key)?;
-    } else if restored.is_none() {
-        repo.mark_deleted_key(key.to_string())?;
     } else {
         repo.mark_dirty_key(key.to_string())?;
     }
@@ -1898,6 +1863,21 @@ pub(super) fn checkout_repo_file_state(
     Ok(())
 }
 
+fn checkout_repo_file_state_to_key_inner(
+    runtime: &Runtime,
+    repo: &Repository,
+    key: &str,
+    state: &CommitFileState,
+    remote: Option<Arc<Remote>>,
+    prepare_replacement: bool,
+) -> Result<(), ErrCtx> {
+    let path = repo.worktree().join(key);
+    ensure_regular_sqlite_file(&path)?;
+    hydrate_repo_file_state(runtime, state, remote)?;
+    write_repo_file_state_inner(runtime, state, &path, prepare_replacement)?;
+    bind_repo_file_state_to_path(runtime, state, &path)
+}
+
 pub(super) fn checkout_repo_file_state_to_path(
     runtime: &Runtime,
     repo: &Repository,
@@ -1906,22 +1886,7 @@ pub(super) fn checkout_repo_file_state_to_path(
     remote: Option<Arc<Remote>>,
 ) -> Result<(), ErrCtx> {
     let key = repo.file_key(path)?;
-    let path = repo.worktree().join(key);
-    if let Ok(metadata) = std::fs::symlink_metadata(&path)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                path.display()
-            )
-            .into(),
-        ));
-    }
-
-    hydrate_repo_file_state(runtime, state, remote)?;
-    write_repo_file_state_to_path(runtime, state, &path)?;
-    bind_repo_file_state_to_path(runtime, state, &path)
+    checkout_repo_file_state_to_key_inner(runtime, repo, &key, state, remote, true)
 }
 
 pub(super) fn checkout_repo_file_state_to_key(
@@ -1931,22 +1896,7 @@ pub(super) fn checkout_repo_file_state_to_key(
     state: &CommitFileState,
     remote: Option<Arc<Remote>>,
 ) -> Result<(), ErrCtx> {
-    let path = repo.worktree().join(key);
-    if let Ok(metadata) = std::fs::symlink_metadata(&path)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                path.display()
-            )
-            .into(),
-        ));
-    }
-
-    hydrate_repo_file_state(runtime, state, remote)?;
-    write_repo_file_state_to_path(runtime, state, &path)?;
-    bind_repo_file_state_to_path(runtime, state, &path)
+    checkout_repo_file_state_to_key_inner(runtime, repo, key, state, remote, true)
 }
 
 pub(super) fn checkout_repo_file_state_to_prepared_key(
@@ -1956,22 +1906,7 @@ pub(super) fn checkout_repo_file_state_to_prepared_key(
     state: &CommitFileState,
     remote: Option<Arc<Remote>>,
 ) -> Result<(), ErrCtx> {
-    let path = repo.worktree().join(key);
-    if let Ok(metadata) = std::fs::symlink_metadata(&path)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                path.display()
-            )
-            .into(),
-        ));
-    }
-
-    hydrate_repo_file_state(runtime, state, remote)?;
-    write_repo_file_state_to_prepared_path(runtime, state, &path)?;
-    bind_repo_file_state_to_path(runtime, state, &path)
+    checkout_repo_file_state_to_key_inner(runtime, repo, key, state, remote, false)
 }
 
 pub(super) fn install_materialized_repo_file_state(
@@ -1983,17 +1918,7 @@ pub(super) fn install_materialized_repo_file_state(
     replacement_prepared: bool,
 ) -> Result<(), ErrCtx> {
     let destination = repo.worktree().join(key);
-    if let Ok(metadata) = std::fs::symlink_metadata(&destination)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                destination.display()
-            )
-            .into(),
-        ));
-    }
+    ensure_regular_sqlite_file(&destination)?;
     let guard = (!replacement_prepared)
         .then(|| prepare_sqlite_path_for_replacement(&destination))
         .transpose()?;
@@ -2029,25 +1954,24 @@ fn repo_file_state_volume(runtime: &Runtime, state: &CommitFileState) -> Result<
     Ok(volume.vid)
 }
 
+fn write_reader_to_file<R: VolumeRead>(reader: &R, output: &mut File) -> Result<(), ErrCtx> {
+    let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
+    for page_idx in reader.page_count().iter() {
+        writer.write_all(reader.read_page(page_idx)?.as_ref())?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 pub(super) fn write_empty_sqlite_file_to_path(path: &Path) -> Result<(), ErrCtx> {
     write_sqlite_file_to_path(path, |_| Ok(()))
 }
-
-const SQLITE_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn write_volume_reader_to_path<R: VolumeRead>(
     reader: &R,
     path: &Path,
 ) -> Result<(), ErrCtx> {
-    write_sqlite_file_to_path(path, |output| {
-        let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
-        for page_idx in reader.page_count().iter() {
-            let page = reader.read_page(page_idx)?;
-            writer.write_all(page.as_ref())?;
-        }
-        writer.flush()?;
-        Ok(())
-    })
+    write_sqlite_file_to_path(path, |output| write_reader_to_file(reader, output))
 }
 
 struct MaterializedSqliteFile {
@@ -2081,130 +2005,101 @@ fn try_patch_repo_file_state_from_backup(
     {
         return Ok(None);
     }
-    // Cryptographically verify the staged backup against the indexed previous commit before using it
-    // as a patch base, so equal-length external edits occurring before backup capture can never leak
-    // unpatched pages into the checked-out database.
     let Some(mut chunk_hashes) = verify_and_load_indexed_state(repo, key, backup, previous)? else {
         return Ok(None);
     };
 
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let started_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    for attempt in 0..100 {
-        let tmp = parent.join(format!(
-            ".graft-checkout-patch-{}-{started_ms}-{attempt}",
-            std::process::id()
-        ));
-        if tmp.exists() {
-            continue;
-        }
-        let patch_result = (|| -> Result<MaterializedSqliteFile, ErrCtx> {
-            #[cfg(target_os = "macos")]
-            let cloned = match clone_file(backup, &tmp) {
-                Ok(()) => true,
-                Err(_) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    false
-                }
-            };
-            #[cfg(not(target_os = "macos"))]
-            let cloned = false;
-            if !cloned {
-                std::fs::copy(backup, &tmp)?;
-            }
-
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&tmp)?;
-            let target_pages = target_snapshot.page_count.to_u32() as usize;
-            let prev_pages = prev_snapshot.page_count.to_u32() as usize;
-            let target_bytes = u64::from(target_snapshot.page_count.to_u32()) * PAGESIZE.as_u64();
-            if target_pages < prev_pages {
-                file.set_len(target_bytes)?;
-            }
-
-            let mut dirty_chunks = BTreeSet::new();
-            let reader = runtime.snapshot_reader(target_snapshot.clone());
-            // Always overwrite page 1 so volatile SQLite header fields match `target` byte-for-byte.
-            let mut pages_to_write = BTreeSet::new();
-            pages_to_write.insert(PageIdx::FIRST);
-            for page_idx in dirty_pages.iter() {
-                pages_to_write.insert(page_idx);
-            }
-            for page_idx in pages_to_write {
-                graft::repo::cancellation_checkpoint()?;
-                let page_number = page_idx.to_u32();
-                let offset = u64::from(page_number - 1) * PAGESIZE.as_u64();
-                let page = reader.read_page(page_idx)?;
-                file.seek(SeekFrom::Start(offset))?;
-                file.write_all(page.as_ref())?;
-                dirty_chunks.insert((page_number - 1) as usize / SQLITE_PAGE_HASH_CHUNK_PAGES);
-            }
-            if target_pages > prev_pages {
-                file.set_len(target_bytes)?;
-                let first_new_chunk = prev_pages.saturating_sub(1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
-                let last_new_chunk = (target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
-                for chunk_index in first_new_chunk..=last_new_chunk {
-                    dirty_chunks.insert(chunk_index);
-                }
-            } else if target_pages < prev_pages {
-                dirty_chunks.insert((target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES);
-            }
-            file.flush()?;
-
-            let page_hashes = if target_bytes >= SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES {
-                let target_chunk_count = target_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES);
-                chunk_hashes.resize(target_chunk_count, [0_u8; 32]);
-                let mut chunk_buf =
-                    Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize());
-                for chunk_index in dirty_chunks {
-                    if chunk_index >= target_chunk_count {
-                        continue;
-                    }
-                    let first_page_zero = chunk_index * SQLITE_PAGE_HASH_CHUNK_PAGES;
-                    let pages_in_chunk =
-                        (target_pages - first_page_zero).min(SQLITE_PAGE_HASH_CHUNK_PAGES);
-                    let chunk_len = pages_in_chunk * PAGESIZE.as_usize();
-                    chunk_buf.resize(chunk_len, 0);
-                    file.seek(SeekFrom::Start(first_page_zero as u64 * PAGESIZE.as_u64()))?;
-                    file.read_exact(&mut chunk_buf)?;
-                    chunk_hashes[chunk_index] =
-                        hash_sqlite_page_chunk((first_page_zero + 1) as u32, &chunk_buf);
-                }
-                Some(chunk_hashes)
-            } else {
-                None
-            };
-
-            drop(file);
-            remove_sqlite_sidecars(destination)?;
-            let fingerprint = replace_sqlite_file_and_capture_clean_fingerprint(
-                &tmp,
-                destination,
-                None,
-                replace_prepared_sqlite_file,
-            )?;
-            Ok(MaterializedSqliteFile { fingerprint, page_hashes })
-        })();
-        match patch_result {
-            Ok(materialized) => return Ok(Some(materialized)),
-            Err(err) => {
+    let parent = ensure_parent_dir(destination)?;
+    let tmp = next_temp_path(parent, "graft-checkout-patch");
+    let patch_result = (|| -> Result<MaterializedSqliteFile, ErrCtx> {
+        #[cfg(target_os = "macos")]
+        let cloned = match clone_file(backup, &tmp) {
+            Ok(()) => true,
+            Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err);
+                false
             }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cloned = false;
+        if !cloned {
+            std::fs::copy(backup, &tmp)?;
+        }
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)?;
+        let target_pages = target_snapshot.page_count.to_u32() as usize;
+        let prev_pages = prev_snapshot.page_count.to_u32() as usize;
+        let target_bytes = u64::from(target_snapshot.page_count.to_u32()) * PAGESIZE.as_u64();
+        if target_pages < prev_pages {
+            file.set_len(target_bytes)?;
+        }
+
+        let mut dirty_chunks = BTreeSet::new();
+        let reader = runtime.snapshot_reader(target_snapshot.clone());
+        let mut pages_to_write = BTreeSet::from([PageIdx::FIRST]);
+        pages_to_write.extend(dirty_pages.iter());
+        for page_idx in pages_to_write {
+            graft::repo::cancellation_checkpoint()?;
+            let page_number = page_idx.to_u32();
+            file.seek(SeekFrom::Start(
+                u64::from(page_number - 1) * PAGESIZE.as_u64(),
+            ))?;
+            file.write_all(reader.read_page(page_idx)?.as_ref())?;
+            dirty_chunks.insert((page_number - 1) as usize / SQLITE_PAGE_HASH_CHUNK_PAGES);
+        }
+        if target_pages > prev_pages {
+            file.set_len(target_bytes)?;
+            let first = prev_pages.saturating_sub(1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
+            let last = (target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES;
+            dirty_chunks.extend(first..=last);
+        } else if target_pages < prev_pages {
+            dirty_chunks.insert((target_pages - 1) / SQLITE_PAGE_HASH_CHUNK_PAGES);
+        }
+        file.flush()?;
+
+        let page_hashes = if target_bytes >= SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES {
+            let target_chunk_count = target_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES);
+            chunk_hashes.resize(target_chunk_count, [0_u8; 32]);
+            let mut chunk_buf =
+                Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize());
+            for chunk_index in dirty_chunks {
+                if chunk_index >= target_chunk_count {
+                    continue;
+                }
+                let first_page_zero = chunk_index * SQLITE_PAGE_HASH_CHUNK_PAGES;
+                let pages_in_chunk =
+                    (target_pages - first_page_zero).min(SQLITE_PAGE_HASH_CHUNK_PAGES);
+                chunk_buf.resize(pages_in_chunk * PAGESIZE.as_usize(), 0);
+                file.seek(SeekFrom::Start(first_page_zero as u64 * PAGESIZE.as_u64()))?;
+                file.read_exact(&mut chunk_buf)?;
+                chunk_hashes[chunk_index] =
+                    hash_sqlite_page_chunk((first_page_zero + 1) as u32, &chunk_buf);
+            }
+            Some(chunk_hashes)
+        } else {
+            None
+        };
+
+        drop(file);
+        remove_sqlite_sidecars(destination)?;
+        let fingerprint = replace_sqlite_file_and_capture_clean_fingerprint(
+            &tmp,
+            destination,
+            None,
+            replace_prepared_sqlite_file,
+        )?;
+        Ok(MaterializedSqliteFile { fingerprint, page_hashes })
+    })();
+    match patch_result {
+        Ok(m) => Ok(Some(m)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
         }
     }
-
-    Ok(None)
 }
 
 pub(super) fn write_sqlite_file_to_path(
@@ -2214,80 +2109,31 @@ pub(super) fn write_sqlite_file_to_path(
     write_sqlite_file_to_path_inner(path, write_contents, true)
 }
 
-fn write_sqlite_file_to_prepared_path(
-    path: &Path,
-    write_contents: impl FnMut(&mut File) -> Result<(), ErrCtx>,
-) -> Result<(), ErrCtx> {
-    write_sqlite_file_to_path_inner(path, write_contents, false)
-}
-
 fn write_sqlite_file_to_path_inner(
     path: &Path,
     mut write_contents: impl FnMut(&mut File) -> Result<(), ErrCtx>,
     prepare_replacement: bool,
 ) -> Result<(), ErrCtx> {
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                path.display()
-            )
-            .into(),
-        ));
+    ensure_regular_sqlite_file(path)?;
+    let parent = ensure_parent_dir(path)?;
+    let tmp = next_temp_path(parent, "graft-checkout");
+    let res = (|| -> Result<(), ErrCtx> {
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        write_contents(&mut output)?;
+        output.flush()?;
+        drop(output);
+        let guard = prepare_replacement
+            .then(|| prepare_sqlite_path_for_replacement(path))
+            .transpose()?;
+        replace_prepared_sqlite_file(&tmp, path, guard)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let started_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    for attempt in 0..100 {
-        let tmp = parent.join(format!(
-            ".graft-checkout-{}-{started_ms}-{attempt}",
-            std::process::id()
-        ));
-        if tmp.exists() {
-            continue;
-        }
-
-        let write_result = (|| -> Result<(), ErrCtx> {
-            let mut output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            write_contents(&mut output)?;
-            output.flush()?;
-            Ok(())
-        })();
-
-        match write_result.and_then(|()| {
-            let replacement_guard = prepare_replacement
-                .then(|| prepare_sqlite_path_for_replacement(path))
-                .transpose()?;
-            replace_prepared_sqlite_file(&tmp, path, replacement_guard)
-        }) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
-        }
-    }
-
-    Err(ErrCtx::InvalidCommand(
-        format!(
-            "could not create temporary checkout file for `{}`",
-            path.display()
-        )
-        .into(),
-    ))
+    res
 }
 
 fn replace_prepared_sqlite_file(
@@ -2301,14 +2147,12 @@ fn replace_prepared_sqlite_file(
         std::fs::rename(temporary, destination)?;
         Ok(())
     }
-
     #[cfg(target_os = "windows")]
     {
         let mut guard = guard;
         if let Some(guard) = guard.as_mut() {
             guard.release_for_filesystem_change();
         }
-
         let backup = temporary.with_extension("graft-replaced");
         match std::fs::rename(destination, &backup) {
             Ok(()) => {}
@@ -2318,7 +2162,6 @@ fn replace_prepared_sqlite_file(
             }
             Err(err) => return Err(err.into()),
         }
-
         if let Err(replace_error) = std::fs::rename(temporary, destination) {
             if let Err(restore_error) = std::fs::rename(&backup, destination) {
                 return Err(ErrCtx::InvalidCommand(
@@ -2332,15 +2175,29 @@ fn replace_prepared_sqlite_file(
             }
             return Err(replace_error.into());
         }
-
         if let Err(err) = std::fs::remove_file(&backup) {
-            tracing::warn!(
-                path = %backup.display(),
-                "failed to remove replaced SQLite backup: {err}"
-            );
+            tracing::warn!(path = %backup.display(), "failed to remove replaced SQLite backup: {err}");
         }
         Ok(())
     }
+}
+
+fn write_repo_file_state_inner(
+    runtime: &Runtime,
+    state: &CommitFileState,
+    path: &Path,
+    prepare_replacement: bool,
+) -> Result<(), ErrCtx> {
+    let snapshot = state.snapshot.to_snapshot();
+    if snapshot.is_empty() {
+        return write_sqlite_file_to_path_inner(path, |_| Ok(()), prepare_replacement);
+    }
+    let reader = runtime.snapshot_reader(snapshot);
+    write_sqlite_file_to_path_inner(
+        path,
+        |output| write_reader_to_file(&reader, output),
+        prepare_replacement,
+    )
 }
 
 pub(super) fn write_repo_file_state_to_path(
@@ -2348,12 +2205,7 @@ pub(super) fn write_repo_file_state_to_path(
     state: &CommitFileState,
     path: &Path,
 ) -> Result<(), ErrCtx> {
-    let snapshot = state.snapshot.to_snapshot();
-    if snapshot.is_empty() {
-        return write_empty_sqlite_file_to_path(path);
-    }
-    let reader = runtime.snapshot_reader(snapshot);
-    write_volume_reader_to_path(&reader, path)
+    write_repo_file_state_inner(runtime, state, path, true)
 }
 
 fn write_repo_file_state_to_path_for_checkout(
@@ -2366,120 +2218,66 @@ fn write_repo_file_state_to_path_for_checkout(
         write_empty_sqlite_file_to_path(path)?;
         return Ok(MaterializedSqliteFile { fingerprint: None, page_hashes: None });
     }
-
-    if let Ok(metadata) = std::fs::symlink_metadata(path)
-        && !metadata.file_type().is_file()
-    {
-        return Err(ErrCtx::InvalidCommand(
-            format!(
-                "path `{}` is not a regular SQLite database file",
-                path.display()
-            )
-            .into(),
-        ));
-    }
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let reader = runtime.snapshot_reader(snapshot.clone());
+    ensure_regular_sqlite_file(path)?;
+    let parent = ensure_parent_dir(path)?;
+    let reader = runtime.snapshot_reader(snapshot);
     let total_pages = reader.page_count().to_u32() as usize;
     let total_bytes = u64::from(reader.page_count().to_u32()) * PAGESIZE.as_u64();
     let compute_hashes = total_bytes >= SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES;
-    let started_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let tmp = next_temp_path(parent, "graft-checkout");
 
-    for attempt in 0..100 {
-        let tmp = parent.join(format!(
-            ".graft-checkout-{}-{started_ms}-{attempt}",
-            std::process::id()
-        ));
-        if tmp.exists() {
-            continue;
-        }
-
-        let write_result = (|| -> Result<Option<Vec<[u8; 32]>>, ErrCtx> {
-            let output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
-            let mut hashes = compute_hashes
-                .then(|| Vec::with_capacity(total_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES)));
-            let mut chunk_buf = if compute_hashes {
-                Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize())
-            } else {
-                Vec::new()
-            };
-            let mut chunk_first_page = 1_u32;
-            for page_idx in reader.page_count().iter() {
-                let page = reader.read_page(page_idx)?;
-                writer.write_all(page.as_ref())?;
-                if compute_hashes {
-                    if chunk_buf.is_empty() {
-                        chunk_first_page = page_idx.to_u32();
-                    }
-                    chunk_buf.extend_from_slice(page.as_ref());
-                    if chunk_buf.len() == SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize() {
-                        hashes
-                            .as_mut()
-                            .expect("chunk hashes allocated")
-                            .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
-                        chunk_buf.clear();
-                    }
+    let res = (|| -> Result<MaterializedSqliteFile, ErrCtx> {
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
+        let mut hashes = compute_hashes
+            .then(|| Vec::with_capacity(total_pages.div_ceil(SQLITE_PAGE_HASH_CHUNK_PAGES)));
+        let mut chunk_buf = if compute_hashes {
+            Vec::with_capacity(SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize())
+        } else {
+            Vec::new()
+        };
+        let mut chunk_first_page = 1_u32;
+        for page_idx in reader.page_count().iter() {
+            let page = reader.read_page(page_idx)?;
+            writer.write_all(page.as_ref())?;
+            if compute_hashes {
+                if chunk_buf.is_empty() {
+                    chunk_first_page = page_idx.to_u32();
+                }
+                chunk_buf.extend_from_slice(page.as_ref());
+                if chunk_buf.len() == SQLITE_PAGE_HASH_CHUNK_PAGES * PAGESIZE.as_usize() {
+                    hashes
+                        .as_mut()
+                        .expect("chunk hashes allocated")
+                        .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
+                    chunk_buf.clear();
                 }
             }
-            if compute_hashes && !chunk_buf.is_empty() {
-                hashes
-                    .as_mut()
-                    .expect("chunk hashes allocated")
-                    .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
-                chunk_buf.clear();
-            }
-            writer.flush()?;
-            Ok(hashes)
-        })();
-
-        match write_result {
-            Ok(page_hashes) => {
-                let replace_result = (|| -> Result<Option<WorktreeFileFingerprint>, ErrCtx> {
-                    let guard = prepare_sqlite_path_for_replacement(path)?;
-                    replace_sqlite_file_and_capture_clean_fingerprint(
-                        &tmp,
-                        path,
-                        Some(guard),
-                        replace_prepared_sqlite_file,
-                    )
-                })();
-                match replace_result {
-                    Ok(fingerprint) => {
-                        return Ok(MaterializedSqliteFile { fingerprint, page_hashes });
-                    }
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(err);
-                    }
-                }
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
         }
+        if compute_hashes && !chunk_buf.is_empty() {
+            hashes
+                .as_mut()
+                .expect("chunk hashes allocated")
+                .push(hash_sqlite_page_chunk(chunk_first_page, &chunk_buf));
+        }
+        writer.flush()?;
+        drop(writer);
+        let guard = prepare_sqlite_path_for_replacement(path)?;
+        let fingerprint = replace_sqlite_file_and_capture_clean_fingerprint(
+            &tmp,
+            path,
+            Some(guard),
+            replace_prepared_sqlite_file,
+        )?;
+        Ok(MaterializedSqliteFile { fingerprint, page_hashes: hashes })
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-
-    Err(ErrCtx::InvalidCommand(
-        format!(
-            "could not create temporary checkout file for `{}`",
-            path.display()
-        )
-        .into(),
-    ))
+    res
 }
 
 pub(crate) fn write_repo_file_state_to_new_path(
@@ -2487,11 +2285,7 @@ pub(crate) fn write_repo_file_state_to_new_path(
     state: &CommitFileState,
     path: &Path,
 ) -> Result<[u8; 32], ErrCtx> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    ensure_parent_dir(path)?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2516,34 +2310,10 @@ pub(crate) fn write_repo_file_state_to_new_path(
         Ok(hasher.finalize().into())
     })();
     drop(output);
-    match write_result {
-        Ok(sha256) => Ok(sha256),
-        Err(error) => {
-            let _ = std::fs::remove_file(path);
-            Err(error)
-        }
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(path);
     }
-}
-
-fn write_repo_file_state_to_prepared_path(
-    runtime: &Runtime,
-    state: &CommitFileState,
-    path: &Path,
-) -> Result<(), ErrCtx> {
-    let snapshot = state.snapshot.to_snapshot();
-    if snapshot.is_empty() {
-        return write_sqlite_file_to_prepared_path(path, |_| Ok(()));
-    }
-    let reader = runtime.snapshot_reader(snapshot);
-    write_sqlite_file_to_prepared_path(path, |output| {
-        let mut writer = std::io::BufWriter::with_capacity(SQLITE_WRITE_BUFFER_BYTES, output);
-        for page_idx in reader.page_count().iter() {
-            let page = reader.read_page(page_idx)?;
-            writer.write_all(page.as_ref())?;
-        }
-        writer.flush()?;
-        Ok(())
-    })
+    write_result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2554,42 +2324,25 @@ pub(super) fn checkout_merge_outcome(
     outcome: &MergeOutcome,
     fast_forward_plan: Option<&CheckoutPlan>,
     previous_files: &BTreeMap<String, CommitFileState>,
-    previous_artifacts: &BTreeMap<String, graft::repo::CommitArtifactState>,
+    previous_artifacts: &BTreeMap<String, CommitArtifactState>,
     remote: Option<Arc<Remote>>,
     clean_previous_worktree: bool,
 ) -> Result<(), ErrCtx> {
     match outcome {
         MergeOutcome::FastForward { .. } => {
             if let Some(plan) = fast_forward_plan {
-                if clean_previous_worktree {
-                    checkout_clean_repo_plan(
-                        runtime,
-                        file,
-                        repo,
-                        plan,
-                        previous_files,
-                        previous_artifacts,
-                        remote,
-                    )?;
-                } else {
-                    checkout_repo_plan(
-                        runtime,
-                        file,
-                        repo,
-                        plan,
-                        previous_files,
-                        previous_artifacts,
-                        remote,
-                    )?;
-                }
+                WorkspaceCheckout::new(runtime, file, repo)?.apply(
+                    plan,
+                    previous_files,
+                    previous_artifacts,
+                    remote,
+                    clean_previous_worktree,
+                )?;
             } else {
                 checkout_repo_head(runtime, file, repo, remote)?;
             }
         }
         MergeOutcome::Merged { staged, conflicted, .. } => {
-            // A conflicted merge can still contain paths whose three-way result is already
-            // clean. Materialize those stage-0 entries immediately, just like Git, so finishing
-            // the merge cannot leave their older worktree contents dirty against the merge commit.
             if !staged.is_empty() {
                 checkout_merged_repo_paths(
                     runtime,
@@ -2601,11 +2354,8 @@ pub(super) fn checkout_merge_outcome(
                     remote,
                 )?;
             }
-            for key in conflicted {
-                // The conflict index establishes the current worktree (ours) as the new
-                // comparison baseline. Drop markers retained by earlier non-materializing
-                // checkpoints; a subsequent write will mark the bound volume dirty again.
-                repo.clear_dirty_key(key)?;
+            if !conflicted.is_empty() {
+                repo.clear_dirty_keys(conflicted.iter().map(String::as_str))?;
             }
         }
         _ => {}
@@ -2622,13 +2372,12 @@ fn checkout_merged_repo_paths(
     previous_artifacts: &BTreeMap<String, CommitArtifactState>,
     remote: Option<Arc<Remote>>,
 ) -> Result<(), ErrCtx> {
-    let staged = staged.iter().cloned().collect::<BTreeSet<_>>();
+    let staged: BTreeSet<&str> = staged.iter().map(String::as_str).collect();
     let index = repo.read_index()?;
-    let mut files = BTreeMap::new();
-    let mut artifacts = BTreeMap::new();
+    let (mut files, mut artifacts) = (BTreeMap::new(), BTreeMap::new());
     for entry in index
         .stage0_entries()
-        .filter(|entry| staged.contains(&entry.path))
+        .filter(|e| staged.contains(e.path.as_str()))
     {
         if let Some(state) = &entry.file {
             files.insert(entry.path.clone(), state.clone());
@@ -2638,13 +2387,13 @@ fn checkout_merged_repo_paths(
     }
     let previous_files = previous_files
         .iter()
-        .filter(|(key, _)| staged.contains(*key))
-        .map(|(key, state)| (key.clone(), state.clone()))
+        .filter(|(k, _)| staged.contains(k.as_str()))
+        .map(|(k, s)| (k.clone(), s.clone()))
         .collect();
     let previous_artifacts = previous_artifacts
         .iter()
-        .filter(|(key, _)| staged.contains(*key))
-        .map(|(key, state)| (key.clone(), state.clone()))
+        .filter(|(k, _)| staged.contains(k.as_str()))
+        .map(|(k, s)| (k.clone(), s.clone()))
         .collect();
     let plan = CheckoutPlan { target: None, files, artifacts };
     WorkspaceCheckout::new(runtime, file, repo)?.apply(

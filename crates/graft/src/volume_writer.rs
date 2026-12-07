@@ -89,7 +89,7 @@ impl VolumeWrite for VolumeWriter {
 
     fn commit(self) -> Result<VolumeReader, GraftErr> {
         let page_count = self.snapshot.page_count;
-        let snapshot = self.runtime.storage().read_write().commit(
+        let snapshot = self.runtime.storage()?.read_write().commit(
             &self.vid,
             self.snapshot,
             page_count,

@@ -1,9 +1,9 @@
 use std::{
     collections::BTreeSet,
     ops::RangeInclusive,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -74,11 +74,125 @@ pub struct Runtime {
 
 static NEXT_RUNTIME_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone)]
+enum LazyStorageTarget {
+    Path(PathBuf),
+    Temporary,
+}
+
+#[derive(Debug)]
+enum StorageSlot {
+    Ready(Arc<FjallStorage>),
+    Lazy {
+        target: LazyStorageTarget,
+        once: OnceLock<Arc<FjallStorage>>,
+        init_lock: parking_lot::Mutex<()>,
+        #[cfg(any(unix, windows))]
+        _session_lock: Option<std::fs::File>,
+    },
+}
+
+impl StorageSlot {
+    fn lazy_path(path: PathBuf) -> std::result::Result<Self, FjallStorageErr> {
+        #[cfg(any(unix, windows))]
+        let session_lock = {
+            let lock_dir = path.parent().unwrap_or(&path);
+            std::fs::create_dir_all(lock_dir)?;
+            let lock_path = lock_dir.join(".fjall-session.lock");
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(FjallStorageErr::IoErr(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!("database lock already held for {}", path.display()),
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(FjallStorageErr::IoErr(err));
+                }
+            }
+        };
+        Ok(Self::Lazy {
+            target: LazyStorageTarget::Path(path),
+            once: OnceLock::new(),
+            init_lock: parking_lot::Mutex::new(()),
+            #[cfg(any(unix, windows))]
+            _session_lock: session_lock,
+        })
+    }
+
+    fn lazy_temporary() -> Self {
+        Self::Lazy {
+            target: LazyStorageTarget::Temporary,
+            once: OnceLock::new(),
+            init_lock: parking_lot::Mutex::new(()),
+            #[cfg(any(unix, windows))]
+            _session_lock: None,
+        }
+    }
+
+    fn get(&self) -> std::result::Result<&Arc<FjallStorage>, FjallStorageErr> {
+        match self {
+            Self::Ready(storage) => Ok(storage),
+            Self::Lazy { target, once, init_lock, .. } => {
+                if let Some(storage) = once.get() {
+                    return Ok(storage);
+                }
+                let _guard = init_lock.lock();
+                if let Some(storage) = once.get() {
+                    return Ok(storage);
+                }
+                let opened = match target {
+                    LazyStorageTarget::Path(path) => FjallStorage::open(path)?,
+                    LazyStorageTarget::Temporary => FjallStorage::open_temporary()?,
+                };
+                let _ = once.set(Arc::new(opened));
+                Ok(once.get().expect("lazy storage initialized"))
+            }
+        }
+    }
+
+    fn has_persisted_storage(&self) -> std::result::Result<bool, FjallStorageErr> {
+        match self {
+            Self::Ready(_) => Ok(true),
+            Self::Lazy {
+                target: LazyStorageTarget::Temporary,
+                once,
+                ..
+            } => Ok(once.get().is_some()),
+            Self::Lazy {
+                target: LazyStorageTarget::Path(path),
+                once,
+                ..
+            } => {
+                if once.get().is_some() {
+                    return Ok(true);
+                }
+                match std::fs::read_dir(path) {
+                    Ok(mut entries) => match entries.next() {
+                        Some(Ok(_)) => Ok(true),
+                        Some(Err(err)) => Err(FjallStorageErr::IoErr(err)),
+                        None => Ok(false),
+                    },
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(err) => Err(FjallStorageErr::IoErr(err)),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RuntimeInner {
     instance_id: u64,
     tokio: tokio::runtime::Handle,
-    storage: Arc<FjallStorage>,
+    storage: StorageSlot,
     remote: Arc<Remote>,
 }
 
@@ -105,10 +219,51 @@ impl Runtime {
             inner: Arc::new(RuntimeInner {
                 instance_id: NEXT_RUNTIME_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 tokio: tokio_rt,
-                storage,
+                storage: StorageSlot::Ready(storage),
                 remote,
             }),
         }
+    }
+
+    /// Create a Graft `Runtime` whose on-disk Fjall storage opens lazily on first access.
+    pub fn new_lazy_path(
+        tokio_rt: tokio::runtime::Handle,
+        remote: Arc<Remote>,
+        path: PathBuf,
+        autosync: Option<Duration>,
+    ) -> std::result::Result<Runtime, FjallStorageErr> {
+        if autosync.is_some() {
+            let storage = Arc::new(FjallStorage::open(path)?);
+            return Ok(Self::new(tokio_rt, remote, storage, autosync));
+        }
+        Ok(Runtime {
+            inner: Arc::new(RuntimeInner {
+                instance_id: NEXT_RUNTIME_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                tokio: tokio_rt,
+                storage: StorageSlot::lazy_path(path)?,
+                remote,
+            }),
+        })
+    }
+
+    /// Create a Graft `Runtime` whose temporary Fjall storage opens lazily on first access.
+    pub fn new_lazy_temporary(
+        tokio_rt: tokio::runtime::Handle,
+        remote: Arc<Remote>,
+        autosync: Option<Duration>,
+    ) -> std::result::Result<Runtime, FjallStorageErr> {
+        if autosync.is_some() {
+            let storage = Arc::new(FjallStorage::open_temporary()?);
+            return Ok(Self::new(tokio_rt, remote, storage, autosync));
+        }
+        Ok(Runtime {
+            inner: Arc::new(RuntimeInner {
+                instance_id: NEXT_RUNTIME_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                tokio: tokio_rt,
+                storage: StorageSlot::lazy_temporary(),
+                remote,
+            }),
+        })
     }
 
     /// Returns an identifier shared by clones of this runtime and unique to its
@@ -117,8 +272,17 @@ impl Runtime {
         self.inner.instance_id
     }
 
-    pub(crate) fn storage(&self) -> &FjallStorage {
-        &self.inner.storage
+    /// Returns whether this runtime already has initialized or persisted Fjall storage.
+    pub fn has_persisted_storage(&self) -> Result<bool> {
+        Ok(self.inner.storage.has_persisted_storage()?)
+    }
+
+    pub(crate) fn storage(&self) -> Result<&FjallStorage> {
+        Ok(self.inner.storage.get()?.as_ref())
+    }
+
+    pub(crate) fn storage_arc(&self) -> Result<Arc<FjallStorage>> {
+        Ok(self.inner.storage.get()?.clone())
     }
 
     pub fn fork_with_storage(&self, storage: Arc<FjallStorage>) -> Runtime {
@@ -138,8 +302,22 @@ impl Runtime {
         Ok(self.fork_with_storage(storage))
     }
 
+    pub fn fork_with_lazy_storage_path(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> std::result::Result<Runtime, FjallStorageErr> {
+        Ok(Runtime {
+            inner: Arc::new(RuntimeInner {
+                instance_id: NEXT_RUNTIME_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                tokio: self.inner.tokio.clone(),
+                storage: StorageSlot::lazy_path(path.as_ref().to_path_buf())?,
+                remote: self.inner.remote.clone(),
+            }),
+        })
+    }
+
     pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         if let Some(commit) = reader.search_page(snapshot, pageidx)? {
             let idx = commit
                 .segment_idx()
@@ -160,7 +338,7 @@ impl Runtime {
             // now that we've fetched the segment, read the page again using a
             // fresh storage reader
             Ok(self
-                .storage()
+                .storage()?
                 .read()
                 .read_page(idx.sid.clone(), pageidx)?
                 .expect("BUG: page not found after fetching"))
@@ -175,7 +353,7 @@ impl Runtime {
     /// searching the page-version index independently for every page.
     pub(crate) fn snapshot_page_origins(&self, snapshot: &Snapshot) -> Result<PageOriginManifest> {
         let mut origins = vec![None; snapshot.page_count.to_usize()];
-        let storage = self.storage().read();
+        let storage = self.storage()?.read();
         let mut visible = storage.iter_visible_pages(snapshot);
         while let Some((segment, pages)) = visible.next().transpose()? {
             for pageidx in pages.iter() {
@@ -203,7 +381,7 @@ impl Runtime {
         pageidx: PageIdx,
         segment: &SegmentId,
     ) -> Result<Page> {
-        if let Some(page) = self.storage().read().read_page(segment.clone(), pageidx)? {
+        if let Some(page) = self.storage()?.read().read_page(segment.clone(), pageidx)? {
             return Ok(page);
         }
         // A manifest also covers remotely backed frames. Preserve the existing
@@ -217,9 +395,7 @@ impl Runtime {
 
     fn run_action_with_remote<A: Action>(&self, action: A, remote: Arc<Remote>) -> Result<()> {
         let span = tracing::debug_span!("Action::run", ?action);
-        let action = action
-            .run(self.inner.storage.clone(), remote)
-            .instrument(span);
+        let action = action.run(self.storage_arc()?, remote).instrument(span);
         let Some(cancellation) = crate::repo::active_cancellation_token() else {
             return self.inner.tokio.block_on(action);
         };
@@ -239,35 +415,73 @@ impl Runtime {
 // tag methods
 impl Runtime {
     pub fn tag_iter(&self) -> impl Iterator<Item = Result<(ByteString, VolumeId)>> {
-        self.storage().read().iter_tags().map_err(GraftErr::from)
+        match self.has_persisted_storage() {
+            Ok(false) => return Vec::new().into_iter(),
+            Ok(true) => {}
+            Err(err) => return vec![Err(err)].into_iter(),
+        }
+        match self.storage() {
+            Ok(storage) => storage
+                .read()
+                .iter_tags()
+                .map_err(GraftErr::from)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Err(err) => vec![Err(err)].into_iter(),
+        }
     }
 
     pub fn tag_exists(&self, name: &str) -> Result<bool> {
-        Ok(self.storage().read().tag_exists(name)?)
+        if !self.has_persisted_storage()? {
+            return Ok(false);
+        }
+        Ok(self.storage()?.read().tag_exists(name)?)
     }
 
     pub fn tag_get(&self, tag: &str) -> Result<Option<VolumeId>> {
-        Ok(self.storage().read().get_tag(tag)?)
+        if !self.has_persisted_storage()? {
+            return Ok(None);
+        }
+        Ok(self.storage()?.read().get_tag(tag)?)
     }
 
     /// retrieves the `VolumeId` for a tag, replacing it with the provided `VolumeId`
     pub fn tag_replace(&self, tag: &str, vid: VolumeId) -> Result<Option<VolumeId>> {
-        Ok(self.storage().read_write().tag_replace(tag, vid)?)
+        Ok(self.storage()?.read_write().tag_replace(tag, vid)?)
     }
 
     pub fn tag_delete(&self, tag: &str) -> Result<()> {
-        Ok(self.storage().tag_delete(tag)?)
+        if !self.has_persisted_storage()? {
+            return Ok(());
+        }
+        Ok(self.storage()?.tag_delete(tag)?)
     }
 }
 
 // volume methods
 impl Runtime {
     pub fn volume_iter(&self) -> impl Iterator<Item = Result<Volume>> {
-        self.storage().read().iter_volumes().map_err(GraftErr::from)
+        match self.has_persisted_storage() {
+            Ok(false) => return Vec::new().into_iter(),
+            Ok(true) => {}
+            Err(err) => return vec![Err(err)].into_iter(),
+        }
+        match self.storage() {
+            Ok(storage) => storage
+                .read()
+                .iter_volumes()
+                .map_err(GraftErr::from)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Err(err) => vec![Err(err)].into_iter(),
+        }
     }
 
     pub fn volume_exists(&self, vid: &VolumeId) -> Result<bool> {
-        Ok(self.storage().read().volume_exists(vid)?)
+        if !self.has_persisted_storage()? {
+            return Ok(false);
+        }
+        Ok(self.storage()?.read().volume_exists(vid)?)
     }
 
     /// opens a volume. if any id is missing, it will be randomly
@@ -280,25 +494,25 @@ impl Runtime {
         remote: Option<LogId>,
     ) -> Result<Volume> {
         Ok(self
-            .storage()
+            .storage()?
             .read_write()
             .volume_open(vid, local, remote)?)
     }
 
     /// creates a new volume by forking an existing logref
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>> {
-        Ok(self.storage().volume_from_logref(logref)?)
+        Ok(self.storage()?.volume_from_logref(logref)?)
     }
 
     /// creates a new volume by forking an existing snapshot
     pub fn volume_from_snapshot(&self, snapshot: &Snapshot) -> Result<Volume> {
-        Ok(self.storage().volume_from_snapshot(snapshot)?)
+        Ok(self.storage()?.volume_from_snapshot(snapshot)?)
     }
 
     /// Whether every page needed to derive new identities for the snapshot's
     /// storage commits is resident, including pages hidden by later commits.
     pub fn snapshot_commits_resident(&self, snapshot: &Snapshot) -> Result<bool> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         for commit in reader.commits(snapshot) {
             let commit = commit?;
             if let Some(index) = commit.segment_idx() {
@@ -314,23 +528,23 @@ impl Runtime {
 
     /// retrieves an existing volume. returns `LogicalErr::VolumeNotFound` if missing
     pub fn volume_get(&self, vid: &VolumeId) -> Result<Volume> {
-        Ok(self.storage().read().volume(vid)?)
+        Ok(self.storage()?.read().volume(vid)?)
     }
 
     /// removes a volume but leaves the underlying logs in place
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<()> {
-        Ok(self.storage().volume_delete(vid)?)
+        Ok(self.storage()?.volume_delete(vid)?)
     }
 
     /// fetches the latest changes to the remote and then pulls them into the volume
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
-        let volume = self.inner.storage.read().volume(&vid)?;
+        let volume = self.storage()?.read().volume(&vid)?;
         self.fetch_log(volume.remote, None)?;
         if volume.pending_commit.is_some() {
-            self.storage().read_write().recover_pending_commit(&vid)?;
+            self.storage()?.read_write().recover_pending_commit(&vid)?;
         }
         Ok(self
-            .storage()
+            .storage()?
             .read_write()
             .sync_remote_to_local(volume.vid)?)
     }
@@ -347,13 +561,13 @@ impl Runtime {
             return Err(LogicalErr::Cancelled.into());
         }
         let action = RemoteCommit { vid }
-            .run(self.inner.storage.clone(), self.inner.remote.clone())
+            .run(self.storage_arc()?, self.inner.remote.clone())
             .instrument(tracing::debug_span!("Action::run", action = "RemoteCommit"));
         self.inner.tokio.block_on(action)
     }
 
     pub fn volume_status(&self, vid: &VolumeId) -> Result<VolumeStatus> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         let volume = reader.volume(vid)?;
         let latest_local = reader.latest_lsn(&volume.local)?;
         let latest_remote = reader.latest_lsn(&volume.remote)?;
@@ -361,7 +575,7 @@ impl Runtime {
     }
 
     pub fn volume_snapshot(&self, vid: &VolumeId) -> Result<Snapshot> {
-        Ok(self.storage().read().snapshot(vid)?)
+        Ok(self.storage()?.read().snapshot(vid)?)
     }
 
     pub fn volume_reader(&self, vid: VolumeId) -> Result<VolumeReader> {
@@ -380,7 +594,7 @@ impl Runtime {
         root_snapshots: &[Snapshot],
         dry_run: bool,
     ) -> Result<StorageGcOutcome> {
-        Ok(self.storage().gc(root_volumes, root_snapshots, dry_run)?)
+        Ok(self.storage()?.gc(root_volumes, root_snapshots, dry_run)?)
     }
 
     pub fn volume_writer(&self, vid: VolumeId) -> Result<VolumeWriter> {
@@ -405,11 +619,11 @@ impl Runtime {
     }
 
     pub fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
-        Ok(self.storage().read().get_commit(log, lsn)?)
+        Ok(self.storage()?.read().get_commit(log, lsn)?)
     }
 
     pub fn commit_hash(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         let Some(commit) = reader.get_commit(log, lsn)? else {
             return Ok(None);
         };
@@ -426,7 +640,7 @@ impl Runtime {
             .build();
             drop(reader);
             return Ok(self
-                .storage()
+                .storage()?
                 .read_write()
                 .cache_commit_hash(log, lsn, hash)?);
         };
@@ -452,7 +666,7 @@ impl Runtime {
         let hash = hash_builder.build();
         drop(reader);
         Ok(self
-            .storage()
+            .storage()?
             .read_write()
             .cache_commit_hash(log, lsn, hash)?)
     }
@@ -461,7 +675,7 @@ impl Runtime {
     /// or updating its cached hash. Missing pages fail even when metadata has a hash.
     #[cfg(feature = "e2ee")]
     pub fn recompute_commit_hash(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         let Some(commit) = reader.get_commit(log, lsn)? else {
             return Ok(None);
         };
@@ -499,7 +713,7 @@ impl Runtime {
     pub fn snapshot_pages(&self, snapshot: &Snapshot) -> Result<PageCount> {
         if let Some((log, lsn)) = snapshot.head() {
             Ok(self
-                .storage()
+                .storage()?
                 .read()
                 .page_count(log, lsn)?
                 .expect("BUG: missing head commit for snapshot"))
@@ -509,16 +723,16 @@ impl Runtime {
     }
 
     pub fn snapshot_is_latest(&self, vid: &VolumeId, snapshot: &Snapshot) -> Result<bool> {
-        Ok(self.storage().read().is_latest_snapshot(vid, snapshot)?)
+        Ok(self.storage()?.read().is_latest_snapshot(vid, snapshot)?)
     }
 
     /// returns the checksum of the snapshot
     pub fn snapshot_checksum(&self, snapshot: &Snapshot) -> Result<Checksum> {
-        Ok(self.storage().read().checksum(snapshot)?)
+        Ok(self.storage()?.read().checksum(snapshot)?)
     }
 
     pub fn snapshot_missing_pages(&self, snapshot: &Snapshot) -> Result<PageSet> {
-        let missing_frames = self.storage().read().find_missing_frames(snapshot)?;
+        let missing_frames = self.storage()?.read().find_missing_frames(snapshot)?;
         // merge missing_frames into a single PageSet
         Ok(missing_frames
             .into_iter()
@@ -582,7 +796,7 @@ impl Runtime {
         let mut min_page_count = previous.page_count;
         let mut visited = 0usize;
         {
-            let reader = self.storage().read();
+            let reader = self.storage()?.read();
             for commit in reader.commits(&delta_snapshot) {
                 let commit = commit?;
                 visited += 1;
@@ -675,7 +889,7 @@ impl Runtime {
         let mut frames = std::collections::BTreeMap::new();
         for snapshot in &pending {
             self.ensure_snapshot_commits(snapshot)?;
-            for frame in self.storage().read().find_missing_frames(snapshot)? {
+            for frame in self.storage()?.read().find_missing_frames(snapshot)? {
                 let key = (frame.sid.clone(), frame.bytes.start, frame.bytes.end);
                 if let Some(previous) = frames.insert(key, frame.clone())
                     && previous != frame
@@ -706,7 +920,7 @@ impl Runtime {
     /// Returns whether a previous complete hydration of this exact snapshot is
     /// recorded in the local storage index.
     pub fn snapshot_hydration_cached(&self, snapshot: &Snapshot) -> Result<bool> {
-        Ok(self.storage().snapshot_hydration_cached(snapshot)?)
+        Ok(self.storage()?.snapshot_hydration_cached(snapshot)?)
     }
 
     pub fn snapshot_hydrate_from(&self, snapshot: Snapshot, remote: Arc<Remote>) -> Result<()> {
@@ -744,7 +958,7 @@ impl Runtime {
         self.inner
             .tokio
             .block_on(crate::rt::action::prepare_snapshots(
-                self.inner.storage.clone(),
+                self.storage_arc()?,
                 remote,
                 snapshots,
                 crate::repo::active_cancellation_token(),
@@ -757,7 +971,7 @@ impl Runtime {
     }
 
     fn ensure_snapshot_commits(&self, snapshot: &Snapshot) -> Result<()> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         for range in snapshot.iter() {
             let start = range.lsns.start().to_u64();
             let end = range.lsns.end().to_u64();
@@ -780,7 +994,7 @@ impl Runtime {
     /// Get the commit history for a Volume (similar to git log).
     /// Returns commits from newest to oldest.
     pub fn volume_log(&self, vid: &VolumeId) -> Result<Vec<CommitInfo>> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         let volume = reader.volume(vid)?;
 
         let mut commits = Vec::new();
@@ -815,7 +1029,7 @@ impl Runtime {
     ///
     /// Returns the new Volume
     pub fn volume_checkout(&self, vid: &VolumeId, target_lsn: LSN) -> Result<Volume> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
         let volume = reader.volume(vid)?;
 
         // Verify target LSN exists
@@ -829,7 +1043,7 @@ impl Runtime {
         // Create new Volume from this historical point (copies commits to new Log)
         drop(reader); // release read lock
         let new_volume = self
-            .storage()
+            .storage()?
             .volume_from_logref(logref)?
             .ok_or_else(|| LogicalErr::VolumeNotFound(vid.clone()))?;
 
@@ -848,7 +1062,7 @@ impl Runtime {
     /// Compare differences between two commits (similar to git diff).
     /// Returns which pages changed.
     pub fn diff_commits(&self, log: &LogId, from_lsn: LSN, to_lsn: LSN) -> Result<DiffResult> {
-        let reader = self.storage().read();
+        let reader = self.storage()?.read();
 
         let from_commit = reader
             .get_commit(log, from_lsn)?
@@ -2123,6 +2337,41 @@ mod tests {
                 .snapshot_delta_pages(&s1, &synthetic_target)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn lazy_storage_propagates_io_errors_when_storage_path_is_inaccessible() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocking_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"file instead of fjall dir").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let runtime =
+            Runtime::new_lazy_path(rt.handle().clone(), remote, blocking_file, None).unwrap();
+
+        assert!(runtime.has_persisted_storage().is_err());
+        assert!(runtime.tag_get("main").is_err());
+        assert!(runtime.tag_exists("main").is_err());
+        assert!(runtime.tag_delete("main").is_err());
+        assert!(runtime.volume_exists(&super::VolumeId::random()).is_err());
+        assert!(
+            runtime
+                .tag_iter()
+                .next()
+                .expect("tag_iter must yield error")
+                .is_err()
+        );
+        assert!(
+            runtime
+                .volume_iter()
+                .next()
+                .expect("volume_iter must yield error")
+                .is_err()
         );
     }
 }

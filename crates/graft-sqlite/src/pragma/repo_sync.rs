@@ -18,8 +18,16 @@ pub(super) fn run_repo_fetch_json(
     refspec: Option<String>,
     all: bool,
 ) -> Result<String, ErrCtx> {
-    let outcome = run_repo_fetch_outcome(repo, remote, branch, refspec, all)?;
-    to_json(&json_fetch_command_outcome(repo, &outcome)?)
+    let o = run_repo_fetch_outcome(repo, remote, branch, refspec, all)?;
+    json_repo_envelope(
+        repo,
+        Some("fetch"),
+        json_obj!(
+            "remote" => o.remote(),
+            "branches" => o.branches(),
+            "commits" => o.commits(),
+        ),
+    )
 }
 
 pub(super) fn run_repo_fetch_outcome(
@@ -57,21 +65,6 @@ pub(super) fn format_fetch_command_outcome(
         )),
         FetchCommandOutcome::Many(outcome) => format_fetch_all_outcome(outcome),
     }
-}
-
-pub(super) fn json_fetch_command_outcome(
-    repo: &Repository,
-    outcome: &FetchCommandOutcome,
-) -> Result<JsonFetchCommandOutcome, ErrCtx> {
-    let (current_head, current_branch) = repo_head_and_branch(repo)?;
-    Ok(JsonFetchCommandOutcome {
-        operation: "fetch",
-        current_head,
-        current_branch,
-        remote: outcome.remote(),
-        branches: outcome.branches(),
-        commits: outcome.commits(),
-    })
 }
 
 pub(super) fn run_repo_pull(
@@ -313,22 +306,6 @@ pub(super) fn format_push_command_outcome(outcome: &PushCommandOutcome) -> Resul
         )),
         PushCommandOutcome::Many(outcome) => format_push_all_outcome(outcome),
     }
-}
-
-pub(super) fn json_push_command_outcome(
-    repo: &Repository,
-    outcome: &PushCommandOutcome,
-) -> Result<JsonPushCommandOutcome, ErrCtx> {
-    let (current_head, current_branch) = repo_head_and_branch(repo)?;
-    Ok(JsonPushCommandOutcome {
-        operation: "push",
-        current_head,
-        current_branch,
-        remote: outcome.remote(),
-        branches: outcome.branches(),
-        commits: outcome.commits(),
-        forced: outcome.forced(),
-    })
 }
 
 pub(super) fn reset_mode_label(mode: ResetMode) -> &'static str {

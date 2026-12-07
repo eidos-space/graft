@@ -1,25 +1,7 @@
 use super::*;
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonBranchList {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) branches: Vec<BranchInfo>,
-    pub(super) remote_branches: Vec<RemoteBranchRef>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonFetchCommandOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remote: String,
-    pub(super) branches: Vec<FetchOutcome>,
-    pub(super) commits: usize,
+pub(super) fn to_json<T: Serialize>(value: &T) -> Result<String, ErrCtx> {
+    serde_json::to_string(value).map_err(|err| ErrCtx::InvalidCommand(err.to_string().into()))
 }
 
 #[derive(Debug, Clone)]
@@ -31,34 +13,19 @@ pub(super) enum FetchCommandOutcome {
 impl FetchCommandOutcome {
     pub(super) fn remote(&self) -> String {
         match self {
-            Self::One(outcome) => outcome.remote.clone(),
-            Self::Many(outcome) => outcome.remote.clone(),
+            Self::One(o) => o.remote.clone(),
+            Self::Many(o) => o.remote.clone(),
         }
     }
-
     pub(super) fn branches(&self) -> Vec<FetchOutcome> {
         match self {
-            Self::One(outcome) => vec![outcome.clone()],
-            Self::Many(outcome) => outcome.branches.clone(),
+            Self::One(o) => vec![o.clone()],
+            Self::Many(o) => o.branches.clone(),
         }
     }
-
     pub(super) fn commits(&self) -> usize {
-        self.branches().iter().map(|branch| branch.commits).sum()
+        self.branches().iter().map(|b| b.commits).sum()
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonPushCommandOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remote: String,
-    pub(super) branches: Vec<PushOutcome>,
-    pub(super) commits: usize,
-    pub(super) forced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,24 +37,21 @@ pub(super) enum PushCommandOutcome {
 impl PushCommandOutcome {
     pub(super) fn remote(&self) -> String {
         match self {
-            Self::One(outcome) => outcome.remote.clone(),
-            Self::Many(outcome) => outcome.remote.clone(),
+            Self::One(o) => o.remote.clone(),
+            Self::Many(o) => o.remote.clone(),
         }
     }
-
     pub(super) fn branches(&self) -> Vec<PushOutcome> {
         match self {
-            Self::One(outcome) => vec![outcome.clone()],
-            Self::Many(outcome) => outcome.branches.clone(),
+            Self::One(o) => vec![o.clone()],
+            Self::Many(o) => o.branches.clone(),
         }
     }
-
     pub(super) fn commits(&self) -> usize {
-        self.branches().iter().map(|branch| branch.commits).sum()
+        self.branches().iter().map(|b| b.commits).sum()
     }
-
     pub(super) fn forced(&self) -> bool {
-        self.branches().iter().any(|branch| branch.forced)
+        self.branches().iter().any(|b| b.forced)
     }
 }
 
@@ -139,57 +103,11 @@ pub(super) struct RepoMergeCommandOutcome {
     pub(super) row_auto_merge: Option<RowAutoMergeResult>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonMergeAbortCommandOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) head: String,
-    pub(super) branch: Option<String>,
-    pub(super) target: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<JsonPathAction>,
-}
-
 #[derive(Debug)]
 pub(super) struct RepoMergeAbortCommandOutcome {
     pub(super) target: String,
     pub(super) branch: Option<String>,
     pub(super) paths: Vec<JsonPathAction>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonMergeContinueCommandOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) head: String,
-    pub(super) branch: Option<String>,
-    pub(super) commit: JsonCommitSummary,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<crate::json::JsonRepoPathDiff>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) materialized: Vec<JsonPathAction>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonCommitOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) head: String,
-    pub(super) branch: Option<String>,
-    pub(super) commit: JsonCommitSummary,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<crate::json::JsonRepoPathDiff>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) materialized: Vec<JsonPathAction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,42 +143,12 @@ pub(crate) struct StatusSpec {
     pub(crate) kind: Option<RepoTrackedPathKind>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonLsFilesOutcome<T> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) stage: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(super) details: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(super) others: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) kind: Option<&'static str>,
-    pub(super) paths: Vec<T>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LsFilesSpec {
     pub(crate) stage: bool,
     pub(crate) details: bool,
     pub(crate) others: bool,
     pub(crate) kind: Option<RepoTrackedPathKind>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonInitOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) graft_dir: String,
-    pub(super) worktree: String,
-    pub(super) path: String,
-    pub(super) kind: &'static str,
-    pub(super) preserved_contents: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -289,106 +177,10 @@ pub(super) struct JsonAddOutcome {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRemoveOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) cached: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<JsonPathAction>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonSwitchOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) head: Option<String>,
-    pub(super) branch: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) target: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<JsonPathAction>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonBranchMutationOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) branch: BranchInfo,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) old_branch: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonTagMutationOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) tag: TagInfo,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonTagListOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) tags: Vec<TagInfo>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub(super) struct JsonRemoteInfo {
     pub(super) name: String,
     pub(super) config: RemoteConfig,
     pub(super) url: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRemoteList {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remotes: Vec<JsonRemoteInfo>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRemoteMutationOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remote: JsonRemoteInfo,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) old_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonCloneOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remote: JsonRemoteInfo,
-    pub(super) branch: String,
-    pub(super) head: String,
-    pub(super) commits: usize,
-    pub(super) graft_dir: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) paths: Vec<JsonPathAction>,
 }
 
 #[derive(Debug)]
@@ -404,56 +196,72 @@ pub(super) struct RepoCloneOutcome {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRemotePruneCommandOutcome {
-    pub(super) operation: &'static str,
+pub(super) struct JsonEnvelope<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) operation: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) current_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) current_branch: Option<String>,
     #[serde(flatten)]
-    pub(super) outcome: RemotePruneOutcome,
+    pub(super) payload: T,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonConfigEntryOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) entry: RepoConfigEntry,
+pub(super) fn json_envelope<T: Serialize>(
+    operation: Option<&'static str>,
+    current_head: Option<String>,
+    current_branch: Option<String>,
+    payload: T,
+) -> Result<String, ErrCtx> {
+    to_json(&JsonEnvelope {
+        operation,
+        current_head,
+        current_branch,
+        payload,
+    })
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonConfigListOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) entries: Vec<RepoConfigEntry>,
+pub(super) fn json_repo_envelope<T: Serialize>(
+    repo: &Repository,
+    operation: Option<&'static str>,
+    payload: T,
+) -> Result<String, ErrCtx> {
+    let (h, b) = repo_head_and_branch(repo)?;
+    json_envelope(operation, h, b, payload)
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonConfigMutationOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) entry: RepoConfigEntry,
+pub(super) fn json_map_insert<T: Serialize>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: T,
+) -> Result<(), ErrCtx> {
+    map.insert(
+        key.to_string(),
+        serde_json::to_value(val).map_err(|e| ErrCtx::InvalidCommand(e.to_string().into()))?,
+    );
+    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonLsRemoteOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) remote: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) default_branch: Option<String>,
-    pub(super) refs: Vec<RemoteBranchRef>,
+pub(super) fn json_map_insert_opt<T: Serialize>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: Option<T>,
+) -> Result<(), ErrCtx> {
+    if let Some(v) = val {
+        json_map_insert(map, key, v)?;
+    }
+    Ok(())
+}
+
+pub(super) fn json_map_insert_vec<T: Serialize>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: Vec<T>,
+) -> Result<(), ErrCtx> {
+    if !val.is_empty() {
+        json_map_insert(map, key, val)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -513,20 +321,6 @@ pub(super) struct JsonRestoreOutcome {
     pub(super) paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) path_details: Vec<JsonPathDetail>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonExportOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) source: Option<String>,
-    pub(super) path: String,
-    pub(super) kind: &'static str,
-    pub(super) output: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -712,7 +506,7 @@ pub(super) struct JsonConflictPath {
     pub(super) resolved: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct JsonConflictArtifact {
     pub(super) id: String,
     pub(super) path: String,
@@ -785,92 +579,12 @@ pub(super) struct JsonCellConflict {
     pub(super) resolution: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonResolveConflictOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) path: String,
-    pub(super) path_kind: &'static str,
-    pub(super) storage: &'static str,
-    pub(super) resolution: &'static str,
-    pub(super) materialized: bool,
-    pub(super) remaining_conflicts: usize,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct RepoResolveConflictOutcome {
     pub(super) path: String,
     pub(super) path_kind: RepoTrackedPathKind,
     pub(super) path_storage: RepoPathStorage,
     pub(super) materialized: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRepoArtifactAudit {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) audit: RepoArtifactAudit,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRepoArtifactRepair {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) outcome: RepoArtifactRepairOutcome,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonLargeFilePruneOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) outcome: RepoLargeFilePruneOutcome,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonStorageGcOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) outcome: graft::local::fjall_storage::StorageGcOutcome,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonLargeFileFetchOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) outcome: RepoLargeFileFetchOutcome,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonLargeFileStatusOutcome {
-    pub(super) operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) outcome: RepoLargeFileStatusOutcome,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -885,26 +599,4 @@ pub(super) struct JsonRepoDiffOutcome<T> {
     pub(super) diff: T,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) content: Option<RepoTextContentDiff>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRepoShowOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    #[serde(flatten)]
-    pub(super) commit: CommitObject,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct JsonRepoLogOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_head: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) current_branch: Option<String>,
-    pub(super) commits: Vec<CommitObject>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) next_cursor: Option<String>,
-    pub(super) has_more: bool,
 }

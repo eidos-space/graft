@@ -801,20 +801,25 @@ pub fn plan_snapshot_merge_with_policy(
     // together avoids serially scanning large databases during merge planning. The readers also
     // retain the page-origin manifests computed above, so both row diffs reuse the same Base map.
     let row_diff_trace = graft::trace::PushTraceSpan::new("sqlite_merge_row_diff");
+    let cancel_ctx = graft::repo::CancellationContext::current();
     let (ours_diff, theirs_diff) = std::thread::scope(|scope| {
         let ours = scope.spawn(|| {
-            row_level_diff_readers_with_page_candidates(
-                &base_reader,
-                &ours_reader,
-                &ours_page_candidates,
-            )
+            cancel_ctx.run(|| {
+                row_level_diff_readers_with_page_candidates(
+                    &base_reader,
+                    &ours_reader,
+                    &ours_page_candidates,
+                )
+            })
         });
         let theirs = scope.spawn(|| {
-            row_level_diff_readers_with_page_candidates(
-                &base_reader,
-                &theirs_reader,
-                &theirs_page_candidates,
-            )
+            cancel_ctx.run(|| {
+                row_level_diff_readers_with_page_candidates(
+                    &base_reader,
+                    &theirs_reader,
+                    &theirs_page_candidates,
+                )
+            })
         });
         (
             ours.join().expect("ours row diff worker panicked"),

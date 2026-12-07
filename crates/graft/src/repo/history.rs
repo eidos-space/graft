@@ -277,6 +277,29 @@ impl Repository {
         ))
     }
 
+    /// Computes a read-only worktree artifact diff against a pre-loaded expected artifact state
+    /// without writing loose objects to `.graft/objects/`.
+    pub fn diff_worktree_artifact_readonly_with_state(
+        &self,
+        key: &str,
+        expected: Option<CommitArtifactState>,
+        config: &FileConfig,
+    ) -> Result<RepoDiff> {
+        let artifact = self.compute_artifact_state_from_path_with_file_config(
+            key,
+            &self.worktree.join(key),
+            config,
+        )?;
+        Ok(diff_repo_path_states(
+            "index",
+            "worktree",
+            key,
+            expected.map(RepoTrackedPathState::Artifact),
+            Some(RepoTrackedPathState::Artifact(artifact)),
+            Some(key),
+        ))
+    }
+
     pub fn diff_worktree_artifact_removal(
         &self,
         path: impl AsRef<Path>,

@@ -47,6 +47,29 @@ impl Repository {
         Ok(())
     }
 
+    /// Computes staged paths and structured staged changes for the given index and tracked maps
+    /// without scanning the worktree.
+    pub fn staged_status_for_index(
+        &self,
+        index: &index::Index,
+        tracked_files: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+    ) -> Result<(Vec<String>, Vec<RepoStagedChange>)> {
+        let staged = index.staged_paths();
+        if staged.is_empty() {
+            return Ok((staged, Vec::new()));
+        }
+        let head_files = self.head_files()?;
+        let head_artifacts = self.head_artifacts()?;
+        let staged_changes = self.staged_changes_for_maps(
+            &head_files,
+            &head_artifacts,
+            tracked_files,
+            tracked_artifacts,
+        );
+        Ok((staged, staged_changes))
+    }
+
     pub fn status(&self) -> Result<RepoStatus> {
         let config = self.config()?;
         let head = self.head()?;
@@ -64,9 +87,31 @@ impl Repository {
         let behind = upstream_status.as_ref().map_or(0, |status| status.behind);
         let merge_head = self.merge_head()?;
         let orig_head = self.orig_head()?;
-        let staged_changes = self.staged_changes_for_index(&index)?;
+        let head_files = self.head_files()?;
+        let head_artifacts = self.head_artifacts()?;
+        let mut tracked_files = head_files.clone();
+        let mut tracked_artifacts = head_artifacts.clone();
+        for entry in index.stage0_entries() {
+            if let Some(file) = &entry.file {
+                tracked_files.insert(entry.path.clone(), file.clone());
+            } else {
+                tracked_files.remove(&entry.path);
+            }
+            if let Some(artifact) = &entry.artifact {
+                tracked_artifacts.insert(entry.path.clone(), artifact.clone());
+            } else {
+                tracked_artifacts.remove(&entry.path);
+            }
+        }
+        let staged_changes = self.staged_changes_for_maps(
+            &head_files,
+            &head_artifacts,
+            &tracked_files,
+            &tracked_artifacts,
+        );
         let conflicted_changes = self.conflicted_changes_for_index(&index);
-        let unstaged_changes = self.unstaged_changes_for_index(&index)?;
+        let unstaged_changes =
+            self.unstaged_changes_for_maps(&tracked_files, &tracked_artifacts)?;
         let unstaged: Vec<String> = unstaged_changes
             .iter()
             .map(|change| change.path.clone())

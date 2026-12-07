@@ -717,6 +717,39 @@ pub(crate) fn active_secret_cancellation_probe()
     ACTIVE_SECRET_CANCELLATION.with(|active| active.borrow().clone())
 }
 
+/// Snapshot of the current thread's cooperative cancellation context for propagation into
+/// scoped worker threads.
+#[derive(Clone, Default)]
+pub struct CancellationContext {
+    token: Option<CancellationToken>,
+    #[cfg(all(feature = "e2ee", any(unix, windows)))]
+    secret_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl CancellationContext {
+    /// Captures the active cancellation token (and native secret probe, if any) on the current thread.
+    pub fn current() -> Self {
+        Self {
+            token: active_cancellation_token(),
+            #[cfg(all(feature = "e2ee", any(unix, windows)))]
+            secret_probe: active_secret_cancellation_probe(),
+        }
+    }
+
+    /// Executes `operation` with this captured cancellation context installed on the current thread.
+    pub fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
+        let run_with_token = || match &self.token {
+            Some(token) => with_cancellation(token, operation),
+            None => operation(),
+        };
+        #[cfg(all(feature = "e2ee", any(unix, windows)))]
+        if let Some(probe) = &self.secret_probe {
+            return with_secret_cancellation(probe.clone(), run_with_token);
+        }
+        run_with_token()
+    }
+}
+
 const CONFIG_FILE: &str = "config.toml";
 const HEAD_FILE: &str = "HEAD";
 const MERGE_HEAD_FILE: &str = "MERGE_HEAD";
@@ -2634,29 +2667,33 @@ fn normalize_commit_table_summary(tables: Vec<CommitTableSummary>) -> Vec<Commit
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        for attempt in 0..100 {
-            let tmp = parent.join(format!(
-                ".graft-tmp-{}-{}-{attempt}",
-                now_ms(),
-                std::process::id()
-            ));
-            if tmp.exists() {
-                continue;
-            }
+    static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static START_MS: OnceLock<u64> = OnceLock::new();
+    let Some(parent) = path.parent() else {
+        fs::write(path, bytes)?;
+        return Ok(());
+    };
+    let start_ms = *START_MS.get_or_init(now_ms);
+    let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".graft-tmp-{start_ms}-{}-{seq}",
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            fs::create_dir_all(parent)?;
             fs::write(&tmp, bytes)?;
-            return match fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let _ = fs::remove_file(&tmp);
-                    Err(err.into())
-                }
-            };
+        } else {
+            return Err(err.into());
         }
     }
-    fs::write(path, bytes)?;
-    Ok(())
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err.into())
+        }
+    }
 }
 
 fn reflog_line(old: Option<&str>, new: Option<&str>, actor: &str, message: &str) -> String {
@@ -2971,6 +3008,179 @@ fn artifact_file_matches(path: &Path, expected: &CommitArtifactState) -> Result<
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+fn check_tracked_artifacts_chunk(
+    worktree: &Path,
+    chunk: &[(&String, &CommitArtifactState)],
+) -> Result<
+    Vec<(
+        String,
+        RepoWorktreeChangeKind,
+        RepoTrackedPathKind,
+        RepoPathStorage,
+    )>,
+> {
+    let mut results = Vec::new();
+    #[cfg(unix)]
+    let mut stat_candidates: Vec<(
+        &String,
+        &CommitArtifactState,
+        PathBuf,
+        ArtifactStatFingerprint,
+    )> = Vec::new();
+    #[cfg(not(unix))]
+    let mut hash_candidates: Vec<(&String, &CommitArtifactState, PathBuf)> = Vec::new();
+
+    for &(path, expected) in chunk {
+        let physical_path = worktree.join(path);
+        match fs::symlink_metadata(&physical_path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    results.push((
+                        path.clone(),
+                        RepoWorktreeChangeKind::Deleted,
+                        artifact_tracked_path_kind(expected),
+                        artifact_tracked_path_storage(expected),
+                    ));
+                } else if metadata.len() != expected.size() {
+                    results.push((
+                        path.clone(),
+                        RepoWorktreeChangeKind::Modified,
+                        artifact_tracked_path_kind(expected),
+                        artifact_tracked_path_storage(expected),
+                    ));
+                } else {
+                    #[cfg(unix)]
+                    stat_candidates.push((
+                        path,
+                        expected,
+                        physical_path,
+                        artifact_stat_fingerprint(&metadata),
+                    ));
+                    #[cfg(not(unix))]
+                    hash_candidates.push((path, expected, physical_path));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                results.push((
+                    path.clone(),
+                    RepoWorktreeChangeKind::Deleted,
+                    artifact_tracked_path_kind(expected),
+                    artifact_tracked_path_storage(expected),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let mut misses = Vec::new();
+        if !stat_candidates.is_empty() {
+            let cache = ARTIFACT_STAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (path, expected, physical_path, fingerprint) in stat_candidates {
+                if let Some(entry) = guard.get(&physical_path)
+                    && entry.expected == *expected.content_hash()
+                    && entry.fingerprint == fingerprint
+                {
+                    if !entry.matches {
+                        results.push((
+                            path.clone(),
+                            RepoWorktreeChangeKind::Modified,
+                            artifact_tracked_path_kind(expected),
+                            artifact_tracked_path_storage(expected),
+                        ));
+                    }
+                } else {
+                    misses.push((path, expected, physical_path, fingerprint));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let mut new_entries = Vec::with_capacity(misses.len());
+            for (path, expected, physical_path, fingerprint) in misses {
+                let bytes = match fs::read(&physical_path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        results.push((
+                            path.clone(),
+                            RepoWorktreeChangeKind::Deleted,
+                            artifact_tracked_path_kind(expected),
+                            artifact_tracked_path_storage(expected),
+                        ));
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let matches = object::ObjectId::for_bytes(&bytes) == *expected.content_hash();
+                if !matches {
+                    results.push((
+                        path.clone(),
+                        RepoWorktreeChangeKind::Modified,
+                        artifact_tracked_path_kind(expected),
+                        artifact_tracked_path_storage(expected),
+                    ));
+                }
+                if fs::symlink_metadata(&physical_path)
+                    .ok()
+                    .filter(|metadata| metadata.file_type().is_file())
+                    .is_some_and(|metadata| artifact_stat_fingerprint(&metadata) == fingerprint)
+                {
+                    new_entries.push((
+                        physical_path,
+                        ArtifactStatCacheEntry {
+                            expected: expected.content_hash().clone(),
+                            fingerprint,
+                            matches,
+                        },
+                    ));
+                }
+            }
+            if !new_entries.is_empty() {
+                let cache = ARTIFACT_STAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.len() + new_entries.len() >= ARTIFACT_STAT_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+                for (physical_path, entry) in new_entries {
+                    guard.insert(physical_path, entry);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    for (path, expected, physical_path) in hash_candidates {
+        let bytes = match fs::read(&physical_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                results.push((
+                    path.clone(),
+                    RepoWorktreeChangeKind::Deleted,
+                    artifact_tracked_path_kind(expected),
+                    artifact_tracked_path_storage(expected),
+                ));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if object::ObjectId::for_bytes(&bytes) != *expected.content_hash() {
+            results.push((
+                path.clone(),
+                RepoWorktreeChangeKind::Modified,
+                artifact_tracked_path_kind(expected),
+                artifact_tracked_path_storage(expected),
+            ));
+        }
+    }
+
+    Ok(results)
 }
 
 fn validate_commit_file_state(state: &CommitFileState) -> Result<()> {

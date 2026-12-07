@@ -49,6 +49,45 @@ impl Repository {
         }
     }
 
+    /// Computes the exact `CommitArtifactState` for a worktree file without writing any loose
+    /// blob or external payload to `.graft/`. Used by read-only `diff` paths.
+    pub(super) fn compute_artifact_state_from_path_with_file_config(
+        &self,
+        key: &str,
+        path: &Path,
+        config: &FileConfig,
+    ) -> Result<CommitArtifactState> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {
+            return Err(RepoErr::Object(object::ObjectErr::InvalidObject {
+                kind: "file",
+                message: format!("path `{}` is not a regular file", path.display()),
+            }));
+        }
+
+        let bytes = fs::read(path)?;
+        let size = bytes.len() as u64;
+        let kind = classify_artifact_bytes(&bytes);
+        let object_kind = object_kind_from_repo_path_kind(kind);
+        let content_hash = object::ObjectId::for_bytes(&bytes);
+        if artifact_storage_for_path(key, kind, size, config) == RepoPathStorage::External {
+            let pointer = object::LargeFilePointerBlob {
+                kind: object_kind,
+                content_hash: content_hash.clone(),
+                size,
+            };
+            let oid = object::Object::Blob(object::BlobObject::LargeFilePointer(pointer)).id();
+            Ok(CommitArtifactState::LargeFile { kind, oid, content_hash, size })
+        } else {
+            let oid = object::Object::Blob(object::BlobObject::File(object::FileBlob {
+                kind: object_kind,
+                bytes,
+            }))
+            .id();
+            Ok(CommitArtifactState::File { kind, oid, content_hash, size })
+        }
+    }
+
     pub(super) fn write_large_file_content(
         &self,
         id: &object::ObjectId,

@@ -55,14 +55,8 @@ pub(super) fn json_limitations(
         .collect()
 }
 
-pub(super) fn json_repo_row_diff(
-    runtime: &Runtime,
-    repo: &Repository,
-    diff: &RepoDiff,
-    table: Option<&str>,
-) -> Result<crate::json::JsonRepoRowDiffResult, ErrCtx> {
-    let paths = diff
-        .paths
+fn json_repo_path_diffs(paths: &[graft::repo::RepoPathDiff]) -> Vec<crate::json::JsonRepoPathDiff> {
+    paths
         .iter()
         .map(|path| crate::json::JsonRepoPathDiff {
             path: path.path.clone(),
@@ -71,7 +65,41 @@ pub(super) fn json_repo_row_diff(
             kind: repo_tracked_path_kind_json_label(path.kind).to_string(),
             storage: repo_path_storage_json_label(path.storage).to_string(),
         })
-        .collect();
+        .collect()
+}
+
+fn unavailable_row_diff_file(
+    file: &graft::repo::RepoFileDiff,
+    change: String,
+    kind: String,
+    storage: String,
+    message: String,
+) -> crate::json::JsonRepoRowDiffFile {
+    crate::json::JsonRepoRowDiffFile {
+        path: file.path.clone(),
+        previous_path: file.previous_path.clone(),
+        change,
+        kind,
+        storage,
+        row_diff_available: false,
+        logical_status: "row_diff_unavailable".to_string(),
+        capabilities: Vec::new(),
+        limitations: Vec::new(),
+        message: Some(message),
+        schema_changes: Vec::new(),
+        tables: Vec::new(),
+        opaque_changes: Vec::new(),
+        telemetry: crate::json::JsonRowDiffTelemetry::default(),
+    }
+}
+
+pub(super) fn json_repo_row_diff(
+    runtime: &Runtime,
+    repo: &Repository,
+    diff: &RepoDiff,
+    table: Option<&str>,
+) -> Result<crate::json::JsonRepoRowDiffResult, ErrCtx> {
+    let paths = json_repo_path_diffs(&diff.paths);
     let files = diff
         .files
         .iter()
@@ -100,42 +128,15 @@ pub(super) fn json_repo_row_diff(
                         tables_scanned: row_diff.telemetry.tables_scanned,
                     },
                 }),
-                Ok(None) => Ok(crate::json::JsonRepoRowDiffFile {
-                    path: file.path.clone(),
-                    previous_path: file.previous_path.clone(),
-                    change: change.clone(),
-                    kind,
-                    storage,
-                    row_diff_available: false,
-                    logical_status: "row_diff_unavailable".to_string(),
-                    capabilities: Vec::new(),
-                    limitations: Vec::new(),
-                    message: Some(format!(
-                        "row diff unavailable for {change} database snapshots"
-                    )),
-                    schema_changes: Vec::new(),
-                    tables: Vec::new(),
-                    opaque_changes: Vec::new(),
-                    telemetry: crate::json::JsonRowDiffTelemetry::default(),
-                }),
-                Err(err) => Ok(crate::json::JsonRepoRowDiffFile {
-                    path: file.path.clone(),
-                    previous_path: file.previous_path.clone(),
-                    change: change.clone(),
-                    kind,
-                    storage,
-                    row_diff_available: false,
-                    logical_status: "row_diff_unavailable".to_string(),
-                    capabilities: Vec::new(),
-                    limitations: Vec::new(),
-                    message: Some(format!(
-                        "row diff unavailable for {change} database snapshots: {err}"
-                    )),
-                    schema_changes: Vec::new(),
-                    tables: Vec::new(),
-                    opaque_changes: Vec::new(),
-                    telemetry: crate::json::JsonRowDiffTelemetry::default(),
-                }),
+                Ok(None) => {
+                    let msg = format!("row diff unavailable for {change} database snapshots");
+                    Ok(unavailable_row_diff_file(file, change, kind, storage, msg))
+                }
+                Err(err) => {
+                    let msg =
+                        format!("row diff unavailable for {change} database snapshots: {err}");
+                    Ok(unavailable_row_diff_file(file, change, kind, storage, msg))
+                }
             }
         })
         .collect::<Result<Vec<_>, ErrCtx>>()?;
@@ -186,17 +187,7 @@ pub(super) fn json_repo_bounded_diff(
     diff: &RepoDiff,
     mode: &crate::row_level_diff::BoundedRowDiffMode,
 ) -> Result<crate::json::JsonRepoBoundedDiffResult, ErrCtx> {
-    let paths = diff
-        .paths
-        .iter()
-        .map(|path| crate::json::JsonRepoPathDiff {
-            path: path.path.clone(),
-            previous_path: path.previous_path.clone(),
-            change: repo_file_change_label(path.change).to_string(),
-            kind: repo_tracked_path_kind_json_label(path.kind).to_string(),
-            storage: repo_path_storage_json_label(path.storage).to_string(),
-        })
-        .collect();
+    let paths = json_repo_path_diffs(&diff.paths);
     let response_mode = match mode {
         crate::row_level_diff::BoundedRowDiffMode::Summary => "summary",
         crate::row_level_diff::BoundedRowDiffMode::Rows { .. } => "rows",
@@ -333,96 +324,44 @@ pub(crate) fn json_table_changes(
         .collect()
 }
 
+fn record_values_to_json(record: &crate::sqlite_parse::Record) -> Vec<serde_json::Value> {
+    record
+        .values
+        .iter()
+        .map(crate::json::JsonRowChange::value_to_json)
+        .collect()
+}
+
 pub(super) fn json_row_change(
     change: &crate::row_level_diff::RowChange,
 ) -> crate::json::JsonRowChange {
-    match change {
-        crate::row_level_diff::RowChange::Insert { rowid, row } => crate::json::JsonRowChange {
-            op: "insert".into(),
-            rowid: Some(*rowid),
-            key: None,
-            values: row
-                .values
-                .iter()
-                .map(crate::json::JsonRowChange::value_to_json)
-                .collect(),
-            old_values: None,
-        },
-        crate::row_level_diff::RowChange::Delete { rowid, row } => crate::json::JsonRowChange {
-            op: "delete".into(),
-            rowid: Some(*rowid),
-            key: None,
-            values: row
-                .values
-                .iter()
-                .map(crate::json::JsonRowChange::value_to_json)
-                .collect(),
-            old_values: None,
-        },
-        crate::row_level_diff::RowChange::Update { rowid, old_row, new_row } => {
-            crate::json::JsonRowChange {
-                op: "update".into(),
-                rowid: Some(*rowid),
-                key: None,
-                values: new_row
-                    .values
-                    .iter()
-                    .map(crate::json::JsonRowChange::value_to_json)
-                    .collect(),
-                old_values: Some(
-                    old_row
-                        .values
-                        .iter()
-                        .map(crate::json::JsonRowChange::value_to_json)
-                        .collect(),
-                ),
-            }
+    use crate::row_level_diff::RowChange as RC;
+    let (op, rowid, key, values, old_values) = match change {
+        RC::Insert { rowid, row } => ("insert", Some(*rowid), None, row, None),
+        RC::Delete { rowid, row } => ("delete", Some(*rowid), None, row, None),
+        RC::Update { rowid, old_row, new_row } => {
+            ("update", Some(*rowid), None, new_row, Some(old_row))
         }
-        crate::row_level_diff::RowChange::PrimaryKeyInsert { key, row } => {
-            crate::json::JsonRowChange {
-                op: "insert".into(),
-                rowid: None,
-                key: Some(json_primary_key(key)),
-                values: row
-                    .values
-                    .iter()
-                    .map(crate::json::JsonRowChange::value_to_json)
-                    .collect(),
-                old_values: None,
-            }
+        RC::PrimaryKeyInsert { key, row } => {
+            ("insert", None, Some(json_primary_key(key)), row, None)
         }
-        crate::row_level_diff::RowChange::PrimaryKeyDelete { key, row } => {
-            crate::json::JsonRowChange {
-                op: "delete".into(),
-                rowid: None,
-                key: Some(json_primary_key(key)),
-                values: row
-                    .values
-                    .iter()
-                    .map(crate::json::JsonRowChange::value_to_json)
-                    .collect(),
-                old_values: None,
-            }
+        RC::PrimaryKeyDelete { key, row } => {
+            ("delete", None, Some(json_primary_key(key)), row, None)
         }
-        crate::row_level_diff::RowChange::PrimaryKeyUpdate { key, old_row, new_row } => {
-            crate::json::JsonRowChange {
-                op: "update".into(),
-                rowid: None,
-                key: Some(json_primary_key(key)),
-                values: new_row
-                    .values
-                    .iter()
-                    .map(crate::json::JsonRowChange::value_to_json)
-                    .collect(),
-                old_values: Some(
-                    old_row
-                        .values
-                        .iter()
-                        .map(crate::json::JsonRowChange::value_to_json)
-                        .collect(),
-                ),
-            }
-        }
+        RC::PrimaryKeyUpdate { key, old_row, new_row } => (
+            "update",
+            None,
+            Some(json_primary_key(key)),
+            new_row,
+            Some(old_row),
+        ),
+    };
+    crate::json::JsonRowChange {
+        op: op.into(),
+        rowid,
+        key,
+        values: record_values_to_json(values),
+        old_values: old_values.map(record_values_to_json),
     }
 }
 

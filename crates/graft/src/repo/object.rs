@@ -149,7 +149,8 @@ impl Object {
             self.kind(),
             payload.len()
         );
-        let mut bytes = header.into_bytes();
+        let mut bytes = Vec::with_capacity(header.len() + payload.len());
+        bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(&payload);
         bytes
     }
@@ -401,12 +402,18 @@ pub struct FileBlob {
 
 impl FileBlob {
     fn canonical_payload(&self) -> String {
-        format!(
-            "file-blob-v2\nkind {}\nsize {}\nencoding base64\ndata {}\n",
+        use std::fmt::Write;
+        let encoded_len = self.bytes.len().div_ceil(3) * 4;
+        let mut out = String::with_capacity(64 + encoded_len);
+        let _ = write!(
+            out,
+            "file-blob-v2\nkind {}\nsize {}\nencoding base64\ndata ",
             self.kind,
-            self.bytes.len(),
-            BASE64_STANDARD.encode(&self.bytes)
-        )
+            self.bytes.len()
+        );
+        BASE64_STANDARD.encode_string(&self.bytes, &mut out);
+        out.push('\n');
+        out
     }
 
     fn decode<'a>(
@@ -614,9 +621,11 @@ impl TreeObject {
     }
 
     fn canonical_payload(&self) -> String {
-        let mut out = "tree-v1\n".to_string();
+        use std::fmt::Write;
+        let mut out = String::with_capacity(8 + self.entries.len() * 112);
+        out.push_str("tree-v1\n");
         for entry in &self.entries {
-            out.push_str(&format!("{} {} {}\n", entry.mode, entry.oid, entry.path));
+            let _ = writeln!(out, "{} {} {}", entry.mode, entry.oid, entry.path);
         }
         out
     }
@@ -986,7 +995,52 @@ impl LooseObjectStore {
     }
 
     pub fn write(&self, object: &Object) -> Result<ObjectId> {
-        self.write_canonical_bytes(&object.canonical_bytes())
+        match object {
+            Object::Blob(BlobObject::File(_) | BlobObject::LargeFilePointer(_)) => {
+                // Structurally canonical and always decodable: encode and hash once.
+                let bytes = object.canonical_bytes();
+                let id = ObjectId::for_bytes(&bytes);
+                self.write_raw_unchecked(&id, &bytes)?;
+                Ok(id)
+            }
+            Object::Tree(tree) => {
+                for entry in &tree.entries {
+                    validate_path(&entry.path)?;
+                }
+                for pair in tree.entries.windows(2) {
+                    if pair[0].path == pair[1].path {
+                        return Err(ObjectErr::InvalidObject {
+                            kind: "tree",
+                            message: format!("duplicate path `{}`", pair[0].path),
+                        });
+                    }
+                    if pair[0].path > pair[1].path {
+                        return Err(ObjectErr::InvalidObject {
+                            kind: "tree",
+                            message: format!(
+                                "unsorted tree entries `{}` before `{}`",
+                                pair[0].path, pair[1].path
+                            ),
+                        });
+                    }
+                }
+                let bytes = object.canonical_bytes();
+                let id = ObjectId::for_bytes(&bytes);
+                self.write_raw_unchecked(&id, &bytes)?;
+                Ok(id)
+            }
+            Object::Blob(BlobObject::SqliteSnapshot(_)) | Object::Commit(_) | Object::Tag(_) => {
+                let bytes = object.canonical_bytes();
+                let decoded = Object::decode(&bytes)?;
+                let expected = decoded.id();
+                let actual = ObjectId::for_bytes(&bytes);
+                if expected != actual {
+                    return Err(ObjectErr::ObjectIdMismatch { expected, actual });
+                }
+                self.write_raw_unchecked(&actual, &bytes)?;
+                Ok(actual)
+            }
+        }
     }
 
     pub fn write_canonical_bytes(&self, bytes: &[u8]) -> Result<ObjectId> {
@@ -1040,14 +1094,37 @@ impl LooseObjectStore {
 
     fn write_raw_unchecked(&self, id: &ObjectId, bytes: &[u8]) -> Result<()> {
         let path = self.path_for(id);
-        if path.exists() {
-            return Ok(());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(bytes)?;
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        use std::io::Write;
+                        file.write_all(bytes)?;
+                        Ok(())
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(err) => Err(err.into()),
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, bytes)?;
-        Ok(())
     }
 }
 
@@ -1276,5 +1353,84 @@ mod tests {
             }],
         }));
         assert!(Object::decode(&out_of_order.canonical_bytes()).is_err());
+    }
+
+    #[test]
+    fn loose_object_store_write_rejects_invalid_and_non_roundtrippable_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LooseObjectStore::new(dir.path().join("objects"));
+        let blob_id = store
+            .write(&Object::Blob(BlobObject::File(FileBlob {
+                kind: FileContentKind::TextFile,
+                bytes: b"hello".to_vec(),
+            })))
+            .unwrap();
+
+        // Duplicate paths in manually constructed TreeObject must be rejected.
+        let dup_tree = Object::Tree(TreeObject {
+            entries: vec![
+                TreeEntry {
+                    mode: TreeEntryMode::Regular,
+                    oid: blob_id.clone(),
+                    path: "dup.txt".to_string(),
+                },
+                TreeEntry {
+                    mode: TreeEntryMode::Regular,
+                    oid: blob_id.clone(),
+                    path: "dup.txt".to_string(),
+                },
+            ],
+        });
+        assert!(store.write(&dup_tree).is_err());
+
+        // Unsorted paths in manually constructed TreeObject must be rejected.
+        let unsorted_tree = Object::Tree(TreeObject {
+            entries: vec![
+                TreeEntry {
+                    mode: TreeEntryMode::Regular,
+                    oid: blob_id.clone(),
+                    path: "z.txt".to_string(),
+                },
+                TreeEntry {
+                    mode: TreeEntryMode::Regular,
+                    oid: blob_id.clone(),
+                    path: "a.txt".to_string(),
+                },
+            ],
+        });
+        assert!(store.write(&unsorted_tree).is_err());
+
+        // Invalid path in manually constructed TreeObject must be rejected.
+        let bad_path_tree = Object::Tree(TreeObject {
+            entries: vec![TreeEntry {
+                mode: TreeEntryMode::Regular,
+                oid: blob_id.clone(),
+                path: "../escape".to_string(),
+            }],
+        });
+        assert!(store.write(&bad_path_tree).is_err());
+
+        // Non-roundtrippable CommitObject header (embedded newline) must be rejected.
+        let valid_tree_id = store
+            .write(&Object::Tree(
+                TreeObject::new(vec![TreeEntry {
+                    mode: TreeEntryMode::Regular,
+                    oid: blob_id,
+                    path: "ok.txt".to_string(),
+                }])
+                .unwrap(),
+            ))
+            .unwrap();
+        let bad_commit = Object::Commit(CommitObject {
+            tree: valid_tree_id,
+            parents: Vec::new(),
+            author: Signature::new("bad\nname", "a@b.c", 1, "+0000"),
+            committer: Signature::new("ok", "a@b.c", 1, "+0000"),
+            repo_format_version: 1,
+            tables: Vec::new(),
+            path_changes: None,
+            message: "msg".to_string(),
+        });
+        assert!(store.write(&bad_commit).is_err());
     }
 }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## Graft 0.16.2 — 2026-12-07
+
+- Status and staging reuse repository metadata and process ordinary files in batches.
+- Staging recognizes a SQLite database that replaces a previously tracked ordinary file.
+- SQLite row diffs preserve row identity when database maintenance moves records between pages.
+
 ## Graft 0.16.1 — 2026-10-19
 
 ### Fixed
