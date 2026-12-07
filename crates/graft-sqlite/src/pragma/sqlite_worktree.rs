@@ -50,6 +50,10 @@ pub(super) struct WorktreeFileFingerprint {
     pub(super) ctime_seconds: i64,
     #[cfg(unix)]
     pub(super) ctime_nanos: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wal: Option<Box<WorktreeFileFingerprint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) journal: Option<Box<WorktreeFileFingerprint>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +67,8 @@ struct WorktreeDiffProbeIdentity {
 struct WorktreeDiffProbe {
     matches: bool,
     table_candidates: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    changed_pages: Option<BTreeSet<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +125,71 @@ static WORKTREE_DIFF_PROBES: OnceLock<
     Mutex<VecDeque<(WorktreeDiffProbeIdentity, WorktreeDiffProbe)>>,
 > = OnceLock::new();
 
+type CleanMainDbFingerprintMap =
+    std::collections::HashMap<(PathBuf, blake3::Hash), (WorktreeFileFingerprint, BTreeSet<u32>)>;
+
+static CLEAN_MAIN_DB_FINGERPRINTS: OnceLock<Mutex<CleanMainDbFingerprintMap>> = OnceLock::new();
+
+fn record_clean_main_db_fingerprint(
+    path: &Path,
+    state: &CommitFileState,
+    wal_pages: BTreeSet<u32>,
+) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let Ok(state_hash) = sqlite_page_index_state_hash(state) else {
+        return;
+    };
+    let main_fp = worktree_file_fingerprint(&metadata);
+    let cache =
+        CLEAN_MAIN_DB_FINGERPRINTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock();
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert((path.to_path_buf(), state_hash), (main_fp, wal_pages));
+}
+
+fn wal_candidate_pages_if_main_unchanged(
+    path: &Path,
+    expected_state: &CommitFileState,
+    overlay: &WalOverlay,
+) -> Option<BTreeSet<u32>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let current_main_fp = worktree_file_fingerprint(&metadata);
+    let state_hash = sqlite_page_index_state_hash(expected_state).ok()?;
+    let cache =
+        CLEAN_MAIN_DB_FINGERPRINTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let guard = cache.lock();
+    let (recorded_fp, prev_wal_pages) = guard.get(&(path.to_path_buf(), state_hash))?;
+    if *recorded_fp != current_main_fp {
+        return None;
+    }
+    let mut candidates = BTreeSet::new();
+    let expected_pages = expected_state.snapshot.page_count.to_u32();
+    let current_pages = overlay.effective_page_count;
+    let max_pages = expected_pages.max(current_pages);
+    if max_pages >= 1 {
+        candidates.insert(1);
+    }
+    for &p in overlay.page_offsets.keys() {
+        if p <= max_pages {
+            candidates.insert(p);
+        }
+    }
+    for &p in prev_wal_pages {
+        if p <= max_pages {
+            candidates.insert(p);
+        }
+    }
+    let min_pages = expected_pages.min(current_pages);
+    for p in (min_pages + 1)..=max_pages {
+        candidates.insert(p);
+    }
+    Some(candidates)
+}
+
 pub(super) const SQLITE_PAGE_HASH_CHUNK_PAGES: usize = PAGE_HASH_CHUNK_PAGES;
 pub(super) const SQLITE_MIN_PAGE_HASH_CACHE_FILE_BYTES: u64 = MIN_PAGE_HASH_CACHE_FILE_BYTES;
 
@@ -138,7 +209,29 @@ pub(super) fn worktree_file_fingerprint(metadata: &std::fs::Metadata) -> Worktre
         ctime_seconds: metadata.ctime(),
         #[cfg(unix)]
         ctime_nanos: metadata.ctime_nsec(),
+        wal: None,
+        journal: None,
     }
+}
+
+fn optional_sidecar_fingerprint(
+    path: &Path,
+    suffix: &str,
+) -> Result<Option<Box<WorktreeFileFingerprint>>, ErrCtx> {
+    let sidecar_path = PathBuf::from(format!("{}{suffix}", path.display()));
+    match std::fs::metadata(&sidecar_path) {
+        Ok(metadata) => Ok(Some(Box::new(worktree_file_fingerprint(&metadata)))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn worktree_file_fingerprint_for_path(path: &Path) -> Result<WorktreeFileFingerprint, ErrCtx> {
+    let metadata = std::fs::metadata(path)?;
+    let mut fp = worktree_file_fingerprint(&metadata);
+    fp.wal = optional_sidecar_fingerprint(path, "-wal")?;
+    fp.journal = optional_sidecar_fingerprint(path, "-journal")?;
+    Ok(fp)
 }
 
 fn worktree_diff_probe_identity(
@@ -146,11 +239,10 @@ fn worktree_diff_probe_identity(
     cache: &SqlitePageHashCache,
     expected: &CommitFileState,
 ) -> Result<WorktreeDiffProbeIdentity, ErrCtx> {
-    let metadata = std::fs::metadata(path)?;
     Ok(WorktreeDiffProbeIdentity {
         path: path.to_path_buf(),
         expected_index: cache.path_for_state(expected)?,
-        fingerprint: worktree_file_fingerprint(&metadata),
+        fingerprint: worktree_file_fingerprint_for_path(path)?,
     })
 }
 
@@ -200,6 +292,7 @@ pub(super) fn record_verified_worktree_diff_probe(
     let probe = WorktreeDiffProbe {
         matches: true,
         table_candidates: Some(BTreeSet::new()),
+        changed_pages: Some(BTreeSet::new()),
     };
     if let Err(error) = cache.store_probe(state, &identity.fingerprint, &probe) {
         tracing::debug!(
@@ -677,16 +770,21 @@ fn page_hash_chunk_count(page_count: usize) -> usize {
 /// version number of the `SQLite` library that last wrote page 1. They are not database content, so
 /// excluding them keeps page indexes portable between rollback-journal and online-backup snapshots
 /// created on different platforms.
+const SQLITE_FORMAT_VERSION_OFFSET: usize = 18;
+const SQLITE_FORMAT_VERSION_BYTES: usize = 2;
+
 fn sqlite_page_chunk_hash(first_page: u32, bytes: &[u8]) -> blake3::Hash {
     if first_page != 1 {
         return blake3::hash(bytes);
     }
 
+    let format_version_end = SQLITE_FORMAT_VERSION_OFFSET + SQLITE_FORMAT_VERSION_BYTES;
     let change_counter_end = SQLITE_FILE_CHANGE_COUNTER_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
     let schema_cookie_end = SQLITE_SCHEMA_COOKIE_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
     let library_version_end = SQLITE_LIBRARY_VERSION_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&bytes[..SQLITE_FILE_CHANGE_COUNTER_OFFSET]);
+    hasher.update(&bytes[..SQLITE_FORMAT_VERSION_OFFSET]);
+    hasher.update(&bytes[format_version_end..SQLITE_FILE_CHANGE_COUNTER_OFFSET]);
     hasher.update(&bytes[change_counter_end..SQLITE_SCHEMA_COOKIE_OFFSET]);
     hasher.update(&bytes[schema_cookie_end..SQLITE_VERSION_VALID_FOR_OFFSET]);
     hasher.update(&bytes[library_version_end..]);
@@ -698,10 +796,13 @@ fn sqlite_page_bytes_equal(page_number: u32, left: &[u8], right: &[u8]) -> bool 
         return left == right;
     }
 
+    let format_version_end = SQLITE_FORMAT_VERSION_OFFSET + SQLITE_FORMAT_VERSION_BYTES;
     let change_counter_end = SQLITE_FILE_CHANGE_COUNTER_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
     let schema_cookie_end = SQLITE_SCHEMA_COOKIE_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
     let library_version_end = SQLITE_LIBRARY_VERSION_OFFSET + SQLITE_VOLATILE_HEADER_FIELD_BYTES;
-    left[..SQLITE_FILE_CHANGE_COUNTER_OFFSET] == right[..SQLITE_FILE_CHANGE_COUNTER_OFFSET]
+    left[..SQLITE_FORMAT_VERSION_OFFSET] == right[..SQLITE_FORMAT_VERSION_OFFSET]
+        && left[format_version_end..SQLITE_FILE_CHANGE_COUNTER_OFFSET]
+            == right[format_version_end..SQLITE_FILE_CHANGE_COUNTER_OFFSET]
         && left[change_counter_end..SQLITE_SCHEMA_COOKIE_OFFSET]
             == right[change_counter_end..SQLITE_SCHEMA_COOKIE_OFFSET]
         && left[schema_cookie_end..SQLITE_VERSION_VALID_FOR_OFFSET]
@@ -713,8 +814,166 @@ fn sqlite_page_bytes_equal(page_number: u32, left: &[u8], right: &[u8]) -> bool 
 ///
 /// This module is the data-plane boundary between repository operations and `SQLite`. Repository
 /// commands must not read physical `SQLite` pages or manipulate Graft volumes directly.
+const WAL_MAGIC_LE: u32 = 0x377f_0682;
+const WAL_MAGIC_BE: u32 = 0x377f_0683;
+const WAL_FORMAT_VERSION: u32 = 3_007_000;
+const WAL_HEADER_BYTES: usize = 32;
+const WAL_FRAME_HEADER_BYTES: usize = 24;
+
+struct WalOverlay {
+    wal_file: Option<Mutex<File>>,
+    page_offsets: std::collections::HashMap<u32, u64>,
+    effective_page_count: u32,
+    main_db_pages: u32,
+}
+
+fn wal_checksum(big_endian: bool, data: &[u8], init: (u32, u32)) -> (u32, u32) {
+    debug_assert_eq!(data.len() % 8, 0);
+    let (mut s0, mut s1) = init;
+    for chunk in data.chunks_exact(8) {
+        let w0 = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let w1 = [chunk[4], chunk[5], chunk[6], chunk[7]];
+        let (x0, x1) = if big_endian {
+            (u32::from_be_bytes(w0), u32::from_be_bytes(w1))
+        } else {
+            (u32::from_le_bytes(w0), u32::from_le_bytes(w1))
+        };
+        s0 = s0.wrapping_add(x0).wrapping_add(s1);
+        s1 = s1.wrapping_add(x1).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+fn parse_committed_wal_overlay(
+    db_path: &Path,
+    main_db_len: u64,
+    expected_page_count: u32,
+) -> Result<Option<WalOverlay>, ErrCtx> {
+    let page_size = PAGESIZE.as_usize();
+    if !main_db_len.is_multiple_of(page_size as u64) {
+        return Ok(None);
+    }
+    let main_db_pages = match u32::try_from(main_db_len / page_size as u64) {
+        Ok(pages) => pages,
+        Err(_) => return Ok(None),
+    };
+
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let mut wal_file = match File::open(&wal_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if main_db_pages == expected_page_count {
+                return Ok(Some(WalOverlay {
+                    wal_file: None,
+                    page_offsets: std::collections::HashMap::new(),
+                    effective_page_count: expected_page_count,
+                    main_db_pages,
+                }));
+            }
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let wal_len = wal_file.metadata()?.len();
+    if wal_len < WAL_HEADER_BYTES as u64 {
+        if main_db_pages == expected_page_count {
+            return Ok(Some(WalOverlay {
+                wal_file: None,
+                page_offsets: std::collections::HashMap::new(),
+                effective_page_count: expected_page_count,
+                main_db_pages,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let mut hdr = [0_u8; WAL_HEADER_BYTES];
+    wal_file.read_exact(&mut hdr)?;
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let big_endian = match magic {
+        WAL_MAGIC_LE => false,
+        WAL_MAGIC_BE => true,
+        _ => return Ok(None),
+    };
+    let format_ver = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let wal_page_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if format_ver != WAL_FORMAT_VERSION || wal_page_size as usize != page_size {
+        return Ok(None);
+    }
+    let salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let hdr_csum1 = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let hdr_csum2 = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    let mut running_csum = wal_checksum(big_endian, &hdr[0..24], (0, 0));
+    if running_csum != (hdr_csum1, hdr_csum2) {
+        return Ok(None);
+    }
+
+    let frame_stride = (WAL_FRAME_HEADER_BYTES + page_size) as u64;
+    let max_frames = (wal_len - WAL_HEADER_BYTES as u64) / frame_stride;
+    let mut frame_buf = vec![0_u8; WAL_FRAME_HEADER_BYTES + page_size];
+    let mut page_offsets = std::collections::HashMap::new();
+    let mut tx_frames: Vec<(u32, u64)> = Vec::new();
+    let mut effective_page_count = main_db_pages;
+
+    for frame_idx in 0..max_frames {
+        graft::repo::cancellation_checkpoint()?;
+        let frame_offset = WAL_HEADER_BYTES as u64 + frame_idx * frame_stride;
+        wal_file.read_exact(&mut frame_buf)?;
+        let fh = &frame_buf[0..WAL_FRAME_HEADER_BYTES];
+        let page_no = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]);
+        let db_size_after_commit = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
+        let f_salt1 = u32::from_be_bytes([fh[8], fh[9], fh[10], fh[11]]);
+        let f_salt2 = u32::from_be_bytes([fh[12], fh[13], fh[14], fh[15]]);
+        let f_csum1 = u32::from_be_bytes([fh[16], fh[17], fh[18], fh[19]]);
+        let f_csum2 = u32::from_be_bytes([fh[20], fh[21], fh[22], fh[23]]);
+        if f_salt1 != salt1 || f_salt2 != salt2 || page_no == 0 {
+            break;
+        }
+        let c1 = wal_checksum(big_endian, &fh[0..8], running_csum);
+        let c2 = wal_checksum(big_endian, &frame_buf[WAL_FRAME_HEADER_BYTES..], c1);
+        if c2 != (f_csum1, f_csum2) {
+            break;
+        }
+        running_csum = c2;
+        tx_frames.push((page_no, frame_offset + WAL_FRAME_HEADER_BYTES as u64));
+        if db_size_after_commit != 0 {
+            for (p, off) in tx_frames.drain(..) {
+                page_offsets.insert(p, off);
+            }
+            page_offsets.retain(|&p, _| p <= db_size_after_commit);
+            effective_page_count = db_size_after_commit;
+        }
+    }
+
+    if effective_page_count != expected_page_count {
+        return Ok(None);
+    }
+    // Verify every page beyond main_db_pages is covered by a committed WAL frame.
+    if effective_page_count > main_db_pages {
+        for p in (main_db_pages + 1)..=effective_page_count {
+            if !page_offsets.contains_key(&p) {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(WalOverlay {
+        wal_file: if page_offsets.is_empty() {
+            None
+        } else {
+            Some(Mutex::new(wal_file))
+        },
+        page_offsets,
+        effective_page_count,
+        main_db_pages,
+    }))
+}
+
 pub(crate) struct PhysicalSqliteReader {
     input: Mutex<File>,
+    wal_overlay: Option<Arc<WalOverlay>>,
     path: PathBuf,
     snapshot_path: PathBuf,
     snapshot: graft::snapshot::Snapshot,
@@ -727,11 +986,12 @@ struct LockedPhysicalSqliteReader {
 }
 
 impl LockedPhysicalSqliteReader {
-    /// Reads the live rollback-journal database under one `SQLite` shared lock.
+    /// Reads the live rollback-journal or WAL database under one `SQLite` shared read transaction.
     ///
-    /// This path is only used after an exact page-index hit, so the bounded sequential scan and
-    /// table mapping finish quickly. Cache misses retain the cloned snapshot path and never hold a
-    /// worktree lock during their authoritative full comparison.
+    /// For `DELETE` mode, reads directly from the main database file. For `WAL` mode, parses
+    /// committed WAL frames and overlays them onto the main database file without running an
+    /// expensive full-database online backup copy. Falls back to `Ok(None)` (online backup) on
+    /// any unexpected journal mode or WAL header/page-count mismatch.
     fn open(path: &Path) -> Result<Option<Self>, ErrCtx> {
         validate_sqlite_source(path)?;
         let source = Connection::open_with_flags(
@@ -741,13 +1001,30 @@ impl LockedPhysicalSqliteReader {
         source.busy_timeout(Duration::from_secs(5))?;
         let journal_mode: String =
             source.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if !journal_mode.eq_ignore_ascii_case("delete") {
-            return Ok(None);
+        if journal_mode.eq_ignore_ascii_case("delete") {
+            source.execute_batch("BEGIN")?;
+            source.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+            let physical = PhysicalSqliteReader::open_snapshot(path, path, None)?;
+            return Ok(Some(Self { physical, _guard: source }));
         }
-        source.execute_batch("BEGIN")?;
-        source.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
-        let physical = PhysicalSqliteReader::open_snapshot(path, path, None)?;
-        Ok(Some(Self { physical, _guard: source }))
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            source.execute_batch("BEGIN")?;
+            source.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+            let expected_page_count: u32 =
+                source.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.file_type().is_file() {
+                return Ok(None);
+            }
+            let Some(overlay) =
+                parse_committed_wal_overlay(path, metadata.len(), expected_page_count)?
+            else {
+                return Ok(None);
+            };
+            let physical = PhysicalSqliteReader::open_with_wal_overlay(path, overlay)?;
+            return Ok(Some(Self { physical, _guard: source }));
+        }
+        Ok(None)
     }
 }
 
@@ -802,6 +1079,10 @@ impl PreparedSqliteStage {
 
     pub(crate) fn changed_page_count(&self) -> usize {
         self.changed_pages.len()
+    }
+
+    pub(crate) fn changed_pages(&self) -> &BTreeSet<u32> {
+        &self.changed_pages
     }
 }
 
@@ -865,10 +1146,37 @@ impl PhysicalSqliteReader {
         snapshot.page_count = PageCount::new(page_count);
         Ok(Self {
             input: Mutex::new(input),
+            wal_overlay: None,
             path: path.to_path_buf(),
             snapshot_path: snapshot_path.to_path_buf(),
             snapshot,
             _snapshot_dir: snapshot_dir,
+        })
+    }
+
+    fn open_with_wal_overlay(path: &Path, overlay: WalOverlay) -> Result<Self, ErrCtx> {
+        let mut input = File::open(path)?;
+        let mut header = [0_u8; 100];
+        if let Some(&wal_offset) = overlay.page_offsets.get(&1)
+            && let Some(wal_file) = overlay.wal_file.as_ref()
+        {
+            let mut wf = wal_file.lock();
+            wf.seek(SeekFrom::Start(wal_offset))?;
+            wf.read_exact(&mut header)?;
+        } else {
+            input.read_exact(&mut header)?;
+        }
+        validate_sqlite_header(path, &header)?;
+
+        let mut snapshot = graft::snapshot::Snapshot::empty();
+        snapshot.page_count = PageCount::new(overlay.effective_page_count);
+        Ok(Self {
+            input: Mutex::new(input),
+            wal_overlay: Some(Arc::new(overlay)),
+            path: path.to_path_buf(),
+            snapshot_path: path.to_path_buf(),
+            snapshot,
+            _snapshot_dir: None,
         })
     }
 
@@ -902,18 +1210,47 @@ impl PhysicalSqliteReader {
         &self,
         mut visitor: impl FnMut(u32, &[u8]) -> Result<(), ErrCtx>,
     ) -> Result<(), ErrCtx> {
+        let page_size = PAGESIZE.as_usize();
+        let page_count = self.page_count().to_u32();
+        let main_db_pages = self
+            .wal_overlay
+            .as_ref()
+            .map_or(page_count, |w| w.main_db_pages.min(page_count));
         let mut input = self.input.lock();
         input.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::with_capacity(PAGE_SCAN_BUFFER_BYTES, &mut *input);
         let mut chunk = vec![0_u8; PAGE_HASH_CHUNK_BYTES];
         let mut first_page = 1_u32;
-        let page_count = self.page_count().to_u32();
         while first_page <= page_count {
             graft::repo::cancellation_checkpoint()?;
             let pages_remaining = (page_count - first_page + 1) as usize;
             let chunk_pages = pages_remaining.min(PAGE_HASH_CHUNK_PAGES);
-            let chunk_bytes = chunk_pages * PAGESIZE.as_usize();
-            reader.read_exact(&mut chunk[..chunk_bytes])?;
+            let chunk_bytes = chunk_pages * page_size;
+            let main_pages_in_chunk = if first_page <= main_db_pages {
+                ((main_db_pages - first_page + 1) as usize).min(chunk_pages)
+            } else {
+                0
+            };
+            let main_bytes = main_pages_in_chunk * page_size;
+            if main_bytes > 0 {
+                reader.read_exact(&mut chunk[..main_bytes])?;
+            }
+            if main_bytes < chunk_bytes {
+                chunk[main_bytes..chunk_bytes].fill(0);
+            }
+            if let Some(overlay) = self.wal_overlay.as_ref()
+                && let Some(wal_file) = overlay.wal_file.as_ref()
+            {
+                let mut wf = wal_file.lock();
+                for offset_idx in 0..chunk_pages {
+                    let page_no = first_page + offset_idx as u32;
+                    if let Some(&wal_offset) = overlay.page_offsets.get(&page_no) {
+                        let start = offset_idx * page_size;
+                        wf.seek(SeekFrom::Start(wal_offset))?;
+                        wf.read_exact(&mut chunk[start..start + page_size])?;
+                    }
+                }
+            }
             visitor(first_page, &chunk[..chunk_bytes])?;
             first_page += chunk_pages as u32;
         }
@@ -936,6 +1273,259 @@ impl PhysicalSqliteReader {
     ) -> Result<Option<BTreeSet<String>>, ErrCtx> {
         let probe = self.cached_diff_probe(runtime, repo, key, expected_state, expected)?;
         Ok(probe.table_candidates)
+    }
+
+    fn read_page_chunk(
+        &self,
+        first_page: u32,
+        chunk_pages: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ErrCtx> {
+        let page_size = PAGESIZE.as_usize();
+        let total_bytes = chunk_pages * page_size;
+        out.clear();
+        out.resize(total_bytes, 0);
+        let page_count = self.page_count().to_u32();
+        let main_db_pages = self
+            .wal_overlay
+            .as_ref()
+            .map_or(page_count, |w| w.main_db_pages.min(page_count));
+        let main_pages_in_chunk = if first_page <= main_db_pages {
+            ((main_db_pages - first_page + 1) as usize).min(chunk_pages)
+        } else {
+            0
+        };
+        let main_bytes = main_pages_in_chunk * page_size;
+        if main_bytes > 0 {
+            let mut input = self.input.lock();
+            input.seek(SeekFrom::Start(
+                u64::from(first_page - 1) * page_size as u64,
+            ))?;
+            input.read_exact(&mut out[..main_bytes])?;
+        }
+        if let Some(overlay) = self.wal_overlay.as_ref()
+            && let Some(wal_file) = overlay.wal_file.as_ref()
+        {
+            let mut wf = wal_file.lock();
+            for offset_idx in 0..chunk_pages {
+                let page_no = first_page + offset_idx as u32;
+                if let Some(&wal_offset) = overlay.page_offsets.get(&page_no) {
+                    let start = offset_idx * page_size;
+                    wf.seek(SeekFrom::Start(wal_offset))?;
+                    wf.read_exact(&mut out[start..start + page_size])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_changed_pages_against_state(
+        &self,
+        expected_state: &CommitFileState,
+        expected: &dyn VolumeRead,
+        cached_hashes: Option<&[[u8; PAGE_HASH_BYTES]]>,
+    ) -> Result<BTreeSet<u32>, ErrCtx> {
+        let mut changed_pages = BTreeSet::new();
+        if let Some(overlay) = self.wal_overlay.as_ref()
+            && let Some(candidates) =
+                wal_candidate_pages_if_main_unchanged(&self.path, expected_state, overlay)
+        {
+            for page_number in candidates {
+                graft::repo::cancellation_checkpoint()?;
+                if page_number > self.page_count().to_u32() {
+                    if page_number <= expected.page_count().to_u32() {
+                        changed_pages.insert(page_number);
+                    }
+                    continue;
+                }
+                let pageidx = PageIdx::try_from(page_number).map_err(|error| {
+                    ErrCtx::InvalidCommand(
+                        format!("invalid SQLite page index {page_number}: {error}").into(),
+                    )
+                })?;
+                let current_page = self.read_page(pageidx)?;
+                let unchanged = expected.page_count().contains(pageidx)
+                    && sqlite_page_bytes_equal(
+                        page_number,
+                        expected.read_page(pageidx)?.as_ref(),
+                        current_page.as_ref(),
+                    );
+                if !unchanged {
+                    changed_pages.insert(page_number);
+                }
+            }
+            return Ok(changed_pages);
+        }
+        let expected_pages = expected.page_count().to_u32();
+        let current_pages = self.page_count().to_u32();
+        #[cfg(unix)]
+        if self.wal_overlay.is_none()
+            && let Some(hashes) = cached_hashes
+            && current_pages >= 512
+        {
+            use std::os::unix::fs::FileExt;
+            let num_chunks = page_hash_chunk_count(current_pages as usize);
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(num_chunks);
+            if workers >= 2 {
+                let file = File::open(&self.snapshot_path)?;
+                let file_ref = &file;
+                let chunks_per_worker = num_chunks.div_ceil(workers);
+                type ChunkDiffBatch = Result<Vec<(u32, Vec<u8>)>, ErrCtx>;
+                let cancel_ctx = graft::repo::CancellationContext::current();
+                let mismatched: Vec<ChunkDiffBatch> = std::thread::scope(|scope| {
+                    (0..num_chunks)
+                        .step_by(chunks_per_worker)
+                        .map(|start_chunk| {
+                            let end_chunk = (start_chunk + chunks_per_worker).min(num_chunks);
+                            let cancel_ctx = cancel_ctx.clone();
+                            scope.spawn(move || {
+                                cancel_ctx.run(|| {
+                                    let mut buf = vec![0_u8; PAGE_HASH_CHUNK_BYTES];
+                                    let mut diffs = Vec::new();
+                                    let page_size = PAGESIZE.as_usize();
+                                    for chunk_idx in start_chunk..end_chunk {
+                                        graft::repo::cancellation_checkpoint()?;
+                                        let first_page =
+                                            (chunk_idx * PAGE_HASH_CHUNK_PAGES) as u32 + 1;
+                                        let chunk_pages = ((current_pages - first_page + 1)
+                                            as usize)
+                                            .min(PAGE_HASH_CHUNK_PAGES);
+                                        let byte_len = chunk_pages * page_size;
+                                        file_ref.read_exact_at(
+                                            &mut buf[..byte_len],
+                                            u64::from(first_page - 1) * page_size as u64,
+                                        )?;
+                                        let last_page = first_page + chunk_pages as u32 - 1;
+                                        let matches = last_page <= expected_pages
+                                            && hashes.get(chunk_idx).is_some_and(|exp| {
+                                                exp == sqlite_page_chunk_hash(
+                                                    first_page,
+                                                    &buf[..byte_len],
+                                                )
+                                                .as_bytes()
+                                            });
+                                        if !matches {
+                                            diffs.push((first_page, buf[..byte_len].to_vec()));
+                                        }
+                                    }
+                                    Ok(diffs)
+                                })
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|h| h.join().expect("sqlite chunk hash worker panicked"))
+                        .collect()
+                });
+                for part in mismatched {
+                    for (first_page, chunk_bytes) in part? {
+                        for (page_offset, page_bytes) in
+                            chunk_bytes.chunks_exact(PAGESIZE.as_usize()).enumerate()
+                        {
+                            let page_number = first_page + page_offset as u32;
+                            let pageidx = PageIdx::try_from(page_number).map_err(|error| {
+                                ErrCtx::InvalidCommand(
+                                    format!("invalid SQLite page index {page_number}: {error}")
+                                        .into(),
+                                )
+                            })?;
+                            let unchanged = expected.page_count().contains(pageidx)
+                                && sqlite_page_bytes_equal(
+                                    page_number,
+                                    expected.read_page(pageidx)?.as_ref(),
+                                    page_bytes,
+                                );
+                            if !unchanged {
+                                changed_pages.insert(page_number);
+                            }
+                        }
+                    }
+                }
+                for page_number in (current_pages + 1)..=expected_pages {
+                    changed_pages.insert(page_number);
+                }
+                return Ok(changed_pages);
+            }
+        }
+        self.visit_page_chunks(|first_page, chunk_bytes| {
+            let chunk_index = (first_page - 1) as usize / PAGE_HASH_CHUNK_PAGES;
+            if let Some(hashes) = cached_hashes {
+                let chunk_page_count = chunk_bytes.len() / PAGESIZE.as_usize();
+                let last_page = first_page + chunk_page_count as u32 - 1;
+                if last_page <= expected_pages
+                    && hashes.get(chunk_index).is_some_and(|expected_hash| {
+                        expected_hash == sqlite_page_chunk_hash(first_page, chunk_bytes).as_bytes()
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            for (page_offset, page_bytes) in
+                chunk_bytes.chunks_exact(PAGESIZE.as_usize()).enumerate()
+            {
+                let page_number = first_page + page_offset as u32;
+                let pageidx = PageIdx::try_from(page_number).map_err(|error| {
+                    ErrCtx::InvalidCommand(
+                        format!("invalid SQLite page index {page_number}: {error}").into(),
+                    )
+                })?;
+                let unchanged = expected.page_count().contains(pageidx)
+                    && sqlite_page_bytes_equal(
+                        page_number,
+                        expected.read_page(pageidx)?.as_ref(),
+                        page_bytes,
+                    );
+                if !unchanged {
+                    changed_pages.insert(page_number);
+                }
+            }
+            Ok(())
+        })?;
+        for page_number in (self.page_count().to_u32() + 1)..=expected_pages {
+            changed_pages.insert(page_number);
+        }
+        Ok(changed_pages)
+    }
+
+    /// Returns a conservative set of changed page numbers between `expected` and this physical
+    /// reader when either a WAL overlay (with unchanged main DB), an in-memory verified probe, or
+    /// a verified page-hash index is available. Returns `None` when no fast page index is available.
+    pub(super) fn changed_page_candidates_for_state(
+        &self,
+        repo: &Repository,
+        key: &str,
+        expected_state: &CommitFileState,
+        expected: &dyn VolumeRead,
+    ) -> Result<Option<BTreeSet<u32>>, ErrCtx> {
+        if let Some(overlay) = self.wal_overlay.as_ref()
+            && let Some(candidates) =
+                wal_candidate_pages_if_main_unchanged(&self.path, expected_state, overlay)
+        {
+            return Ok(Some(candidates));
+        }
+        if self.snapshot_path != self.path {
+            return Ok(None);
+        }
+        let cache = SqlitePageHashCache::new(repo, key);
+        if let Ok(identity) = worktree_diff_probe_identity(&self.path, &cache, expected_state)
+            && let Some(probe) = load_worktree_diff_probe(&identity)
+            && let Some(pages) = probe.changed_pages
+        {
+            return Ok(Some(pages));
+        }
+        let Some(expected_hashes) = cache.load(expected_state)? else {
+            return Ok(None);
+        };
+        let changed = self.collect_changed_pages_against_state(
+            expected_state,
+            expected,
+            Some(&expected_hashes),
+        )?;
+        Ok(Some(changed))
     }
 
     /// Reuses the physical worktree as a fast staged-snapshot reader only when every byte still
@@ -1056,11 +1646,82 @@ impl PhysicalSqliteReader {
         Ok(Some(tables))
     }
 
+    /// Pure-Rust interior-page-only B-tree page ownership derivation.
+    ///
+    /// Returns `Ok(Some(owners))` only when `auto_vacuum == 0`, page size is 4096, and the union
+    /// of page 1, `sqlite_master`, all `sqlite_master` B-trees, and freelist pages accounts for
+    /// 100% of `1..=page_count` (proving zero overflow pages exist). Otherwise returns `Ok(None)`
+    /// so the caller falls back to `SQLite`'s `dbstat` virtual table.
+    fn fast_btree_page_owners(
+        &self,
+        filter: Option<&BTreeSet<u32>>,
+        tables: Option<&BTreeSet<String>>,
+    ) -> Result<Option<BTreeMap<u32, String>>, ErrCtx> {
+        let page_count = self.page_count().to_u32();
+        if page_count == 0 || page_count >= 262_145 {
+            return Ok(None);
+        }
+        let page1 = self.read_page(PageIdx::FIRST)?;
+        let header = page1.as_ref();
+        if header.len() < 100 || &header[..16] != SQLITE_DATABASE_MAGIC {
+            return Ok(None);
+        }
+        let page_size = u16::from_be_bytes([header[16], header[17]]);
+        let auto_vacuum = u32::from_be_bytes([header[52], header[53], header[54], header[55]]);
+        if page_size != PAGESIZE.as_u32() as u16 || auto_vacuum != 0 {
+            return Ok(None);
+        }
+        let Some(freelist) = sqlite_freelist_pages(self)? else {
+            return Ok(None);
+        };
+        let Ok(scanner) = crate::sqlite_parse::TableScanner::new(self) else {
+            return Ok(None);
+        };
+        let Ok(master) = scanner.read_master_table() else {
+            return Ok(None);
+        };
+        let Ok(master_pages) = scanner.btree_all_pages(1) else {
+            return Ok(None);
+        };
+        let mut covered = BTreeSet::new();
+        covered.insert(1);
+        covered.extend(master_pages);
+        covered.extend(freelist);
+
+        let mut owners = BTreeMap::new();
+        for entry in &master {
+            if entry.root_page == 0 {
+                continue;
+            }
+            let Ok(pages) = scanner.btree_all_pages(entry.root_page) else {
+                return Ok(None);
+            };
+            let include_table = !entry.table_name.starts_with("sqlite_")
+                && tables.is_none_or(|allowed| allowed.contains(&entry.table_name));
+            for page_no in pages {
+                if page_no == 0 || page_no > page_count {
+                    return Ok(None);
+                }
+                covered.insert(page_no);
+                if include_table && filter.is_none_or(|wanted| wanted.contains(&page_no)) {
+                    owners.insert(page_no, entry.table_name.clone());
+                }
+            }
+        }
+        if covered.len() != page_count as usize {
+            return Ok(None);
+        }
+        Ok(Some(owners))
+    }
+
     fn dbstat_page_owners(
         &self,
         filter: Option<&BTreeSet<u32>>,
         tables: Option<&BTreeSet<String>>,
     ) -> Result<Option<BTreeMap<u32, String>>, ErrCtx> {
+        if let Some(owners) = self.fast_btree_page_owners(filter, tables)? {
+            return Ok(Some(owners));
+        }
         let connection = Connection::open_with_flags(
             &self.snapshot_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1189,6 +1850,7 @@ impl PhysicalSqliteReader {
             return Ok(WorktreeDiffProbe {
                 matches: self.matches_state(runtime, expected_state)?,
                 table_candidates: None,
+                changed_pages: None,
             });
         }
         let cache = SqlitePageHashCache::new(repo, key);
@@ -1217,42 +1879,11 @@ impl PhysicalSqliteReader {
             }
         };
 
-        let mut changed_pages = BTreeSet::new();
-        self.visit_page_chunks(|first_page, chunk_bytes| {
-            let chunk_index = (first_page - 1) as usize / PAGE_HASH_CHUNK_PAGES;
-            let current_hash = sqlite_page_chunk_hash(first_page, chunk_bytes);
-            if cached_hashes
-                .as_ref()
-                .and_then(|hashes| hashes.get(chunk_index))
-                .is_some_and(|expected_hash| expected_hash == current_hash.as_bytes())
-            {
-                return Ok(());
-            }
-
-            for (page_offset, page_bytes) in
-                chunk_bytes.chunks_exact(PAGESIZE.as_usize()).enumerate()
-            {
-                let page_number = first_page + page_offset as u32;
-                let pageidx = PageIdx::try_from(page_number).map_err(|error| {
-                    ErrCtx::InvalidCommand(
-                        format!("invalid SQLite page index {page_number}: {error}").into(),
-                    )
-                })?;
-                let unchanged = expected.page_count().contains(pageidx)
-                    && sqlite_page_bytes_equal(
-                        page_number,
-                        expected.read_page(pageidx)?.as_ref(),
-                        page_bytes,
-                    );
-                if !unchanged {
-                    changed_pages.insert(page_number);
-                }
-            }
-            Ok(())
-        })?;
-        for page_number in (self.page_count().to_u32() + 1)..=expected.page_count().to_u32() {
-            changed_pages.insert(page_number);
-        }
+        let changed_pages = self.collect_changed_pages_against_state(
+            expected_state,
+            expected,
+            cached_hashes.as_deref(),
+        )?;
         let expected_ownership = match cache.load_ownership(expected_state) {
             Ok(index) => index,
             Err(error) => {
@@ -1279,11 +1910,24 @@ impl PhysicalSqliteReader {
         let probe = WorktreeDiffProbe {
             matches: changed_pages.is_empty(),
             table_candidates,
+            changed_pages: Some(changed_pages),
         };
-        if let Err(error) = cache.store_probe(expected_state, &identity.fingerprint, &probe) {
-            tracing::debug!(?error, "failed to persist SQLite worktree probe");
+        if worktree_file_fingerprint_for_path(&self.path).ok().as_ref()
+            == Some(&identity.fingerprint)
+        {
+            if probe.matches {
+                let wal_pages = self
+                    .wal_overlay
+                    .as_ref()
+                    .map(|w| w.page_offsets.keys().copied().collect())
+                    .unwrap_or_default();
+                record_clean_main_db_fingerprint(&self.path, expected_state, wal_pages);
+            }
+            if let Err(error) = cache.store_probe(expected_state, &identity.fingerprint, &probe) {
+                tracing::debug!(?error, "failed to persist SQLite worktree probe");
+            }
+            store_worktree_diff_probe(identity, probe.clone());
         }
-        store_worktree_diff_probe(identity, probe.clone());
         Ok(probe)
     }
 }
@@ -1574,11 +2218,37 @@ impl VolumeRead for PhysicalSqliteReader {
     }
 
     fn read_page(&self, pageidx: PageIdx) -> Result<Page, graft::err::GraftErr> {
-        if pageidx.to_u32() > self.page_count().to_u32() {
+        let page_no = pageidx.to_u32();
+        if page_no > self.page_count().to_u32() {
             return Ok(Page::EMPTY);
         }
-        let offset = u64::from(pageidx.to_u32() - 1) * PAGESIZE.as_u64();
         let mut page_bytes = vec![0_u8; PAGESIZE.as_usize()];
+        if let Some(overlay) = self.wal_overlay.as_ref()
+            && let Some(&wal_offset) = overlay.page_offsets.get(&page_no)
+            && let Some(wal_file) = overlay.wal_file.as_ref()
+        {
+            let mut wf = wal_file.lock();
+            wf.seek(SeekFrom::Start(wal_offset)).map_err(|err| {
+                graft::err::LogicalErr::Other(format!(
+                    "failed to seek SQLite WAL `{}`: {err}",
+                    self.path.display()
+                ))
+            })?;
+            wf.read_exact(&mut page_bytes).map_err(|err| {
+                graft::err::LogicalErr::Other(format!(
+                    "failed to read SQLite WAL `{}`: {err}",
+                    self.path.display()
+                ))
+            })?;
+            return Page::try_from(page_bytes.as_slice()).map_err(|err| {
+                graft::err::LogicalErr::Other(format!(
+                    "invalid SQLite WAL page in `{}`: {err}",
+                    self.path.display()
+                ))
+                .into()
+            });
+        }
+        let offset = u64::from(page_no - 1) * PAGESIZE.as_u64();
         let mut input = self.input.lock();
         input.seek(SeekFrom::Start(offset)).map_err(|err| {
             graft::err::LogicalErr::Other(format!(
@@ -1629,7 +2299,7 @@ pub(super) fn physical_sqlite_file_matches_cached_state(
 /// Verifies the on-disk `SQLite` database while an exclusive replacement lock is already held by
 /// `preflight_workspace_checkout`, avoiding a second locking connection on the same handle.
 /// On success the caller must keep the read descriptor through replacement. On POSIX, closing
-/// *any* descriptor for this inode releases this process's SQLite record locks.
+/// *any* descriptor for this inode releases this process's `SQLite` record locks.
 pub(super) fn verified_locked_sqlite_file(
     runtime: &Runtime,
     repo: &Repository,
@@ -1968,9 +2638,7 @@ fn prepare_physical_sqlite_file_state_with_cache(
         },
         _ => None,
     };
-    if cached_hashes.is_some()
-        && let Some(locked) = LockedPhysicalSqliteReader::open(path)?
-    {
+    if let Some(locked) = LockedPhysicalSqliteReader::open(path)? {
         let (state, changed_pages, page_hash_cache_hit) = import_sqlite_reader_state(
             runtime,
             path,
@@ -2093,32 +2761,42 @@ fn import_sqlite_reader_state(
     let mut target = None;
     let mut changed_pages = BTreeSet::new();
     let page_count = physical.page_count().to_u32() as usize;
-    let mut current_hashes = Vec::with_capacity(page_hash_chunk_count(page_count));
+    let mut current_hashes = Vec::new();
+    let mut used_wal_fast_path = false;
 
-    physical.visit_page_chunks(|first_page, chunk_bytes| {
-        let current_hash = *sqlite_page_chunk_hash(first_page, chunk_bytes).as_bytes();
-        current_hashes.push(current_hash);
-        let chunk_index = (first_page - 1) as usize / PAGE_HASH_CHUNK_PAGES;
-        if cached_hashes
-            .as_ref()
-            .and_then(|hashes| hashes.get(chunk_index))
-            .is_some_and(|expected| expected == &current_hash)
-        {
-            return Ok(());
-        }
+    let probe_candidates = if let (Some(base_state), Some(cache), Some(hashes)) =
+        (base, cache, cached_hashes.as_ref())
+        && physical.snapshot_path == physical.path
+        && physical.page_count() == base_state.snapshot.page_count
+        && hashes.len() == page_hash_chunk_count(page_count)
+        && let Ok(identity) = worktree_diff_probe_identity(path, cache, base_state)
+        && let Some(probe) = load_worktree_diff_probe(&identity)
+    {
+        probe.changed_pages
+    } else {
+        None
+    };
 
-        for (page_offset, page_bytes) in chunk_bytes.chunks_exact(PAGESIZE.as_usize()).enumerate() {
-            let page_number = first_page + page_offset as u32;
+    if let (Some(base_state), Some(overlay)) = (base, physical.wal_overlay.as_ref())
+        && let Some(candidates) = wal_candidate_pages_if_main_unchanged(path, base_state, overlay)
+    {
+        used_wal_fast_path = true;
+        for page_number in candidates {
+            graft::repo::cancellation_checkpoint()?;
+            if page_number > physical.page_count().to_u32() {
+                continue;
+            }
             let pageidx = PageIdx::try_from(page_number).map_err(|error| {
                 ErrCtx::InvalidCommand(
                     format!("invalid SQLite page index in `{}`: {error}", path.display()).into(),
                 )
             })?;
+            let current_page = physical.read_page(pageidx)?;
             let unchanged = match &base_reader {
                 Some(reader) if reader.page_count().contains(pageidx) => sqlite_page_bytes_equal(
                     page_number,
                     reader.read_page(pageidx)?.as_ref(),
-                    page_bytes,
+                    current_page.as_ref(),
                 ),
                 _ => false,
             };
@@ -2127,15 +2805,95 @@ fn import_sqlite_reader_state(
             }
             changed_pages.insert(page_number);
             let target = ensure_import_target(runtime, base, &mut target)?;
-            let page = Page::try_from(page_bytes).map_err(|error| {
+            target.writer.write_page(pageidx, current_page)?;
+        }
+    } else if let Some(candidates) = probe_candidates {
+        current_hashes = cached_hashes.expect("verified cached hashes");
+        let mut dirty_chunks = BTreeSet::new();
+        for page_number in candidates {
+            graft::repo::cancellation_checkpoint()?;
+            if page_number == 0 || page_number > physical.page_count().to_u32() {
+                continue;
+            }
+            let pageidx = PageIdx::try_from(page_number).map_err(|error| {
                 ErrCtx::InvalidCommand(
-                    format!("invalid SQLite page in `{}`: {error}", path.display()).into(),
+                    format!("invalid SQLite page index in `{}`: {error}", path.display()).into(),
                 )
             })?;
-            target.writer.write_page(pageidx, page)?;
+            let current_page = physical.read_page(pageidx)?;
+            let unchanged = match &base_reader {
+                Some(reader) if reader.page_count().contains(pageidx) => sqlite_page_bytes_equal(
+                    page_number,
+                    reader.read_page(pageidx)?.as_ref(),
+                    current_page.as_ref(),
+                ),
+                _ => false,
+            };
+            if unchanged {
+                continue;
+            }
+            changed_pages.insert(page_number);
+            dirty_chunks.insert((page_number - 1) as usize / PAGE_HASH_CHUNK_PAGES);
+            let target = ensure_import_target(runtime, base, &mut target)?;
+            target.writer.write_page(pageidx, current_page)?;
         }
-        Ok(())
-    })?;
+        let total_pages = physical.page_count().to_u32();
+        let mut chunk_buf = Vec::with_capacity(PAGE_HASH_CHUNK_BYTES);
+        for chunk_idx in dirty_chunks {
+            let first_page = (chunk_idx * PAGE_HASH_CHUNK_PAGES) as u32 + 1;
+            let chunk_pages = ((total_pages - first_page + 1) as usize).min(PAGE_HASH_CHUNK_PAGES);
+            physical.read_page_chunk(first_page, chunk_pages, &mut chunk_buf)?;
+            current_hashes[chunk_idx] = *sqlite_page_chunk_hash(first_page, &chunk_buf).as_bytes();
+        }
+    } else {
+        current_hashes.reserve(page_hash_chunk_count(page_count));
+        physical.visit_page_chunks(|first_page, chunk_bytes| {
+            let current_hash = *sqlite_page_chunk_hash(first_page, chunk_bytes).as_bytes();
+            current_hashes.push(current_hash);
+            let chunk_index = (first_page - 1) as usize / PAGE_HASH_CHUNK_PAGES;
+            if cached_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.get(chunk_index))
+                .is_some_and(|expected| expected == &current_hash)
+            {
+                return Ok(());
+            }
+
+            for (page_offset, page_bytes) in
+                chunk_bytes.chunks_exact(PAGESIZE.as_usize()).enumerate()
+            {
+                let page_number = first_page + page_offset as u32;
+                let pageidx = PageIdx::try_from(page_number).map_err(|error| {
+                    ErrCtx::InvalidCommand(
+                        format!("invalid SQLite page index in `{}`: {error}", path.display())
+                            .into(),
+                    )
+                })?;
+                let unchanged = match &base_reader {
+                    Some(reader) if reader.page_count().contains(pageidx) => {
+                        sqlite_page_bytes_equal(
+                            page_number,
+                            reader.read_page(pageidx)?.as_ref(),
+                            page_bytes,
+                        )
+                    }
+                    _ => false,
+                };
+                if unchanged {
+                    continue;
+                }
+                changed_pages.insert(page_number);
+                let target = ensure_import_target(runtime, base, &mut target)?;
+                let page = Page::try_from(page_bytes).map_err(|error| {
+                    ErrCtx::InvalidCommand(
+                        format!("invalid SQLite page in `{}`: {error}", path.display()).into(),
+                    )
+                })?;
+                target.writer.write_page(pageidx, page)?;
+            }
+            Ok(())
+        })?;
+    }
 
     if base.is_none_or(|state| state.snapshot.page_count != physical.page_count()) {
         if let Some(base) = base {
@@ -2155,7 +2913,16 @@ fn import_sqlite_reader_state(
             .cloned()
             .expect("an unchanged import must have a base snapshot"),
     };
-    if let Some(cache) = cache
+    if physical.snapshot_path == physical.path {
+        let wal_pages = physical
+            .wal_overlay
+            .as_ref()
+            .map(|w| w.page_offsets.keys().copied().collect())
+            .unwrap_or_default();
+        record_clean_main_db_fingerprint(path, &state, wal_pages);
+    }
+    if !used_wal_fast_path
+        && let Some(cache) = cache
         && let Err(error) = cache.store(&state, &current_hashes)
     {
         tracing::debug!(?error, "failed to persist SQLite page-index cache");
@@ -3177,9 +3944,68 @@ mod tests {
                 .unwrap();
 
         assert!(prepared.page_hash_cache_hit());
-        assert!(prepared.physical.is_some());
-        assert!(prepared.prepared_table_candidates.is_none());
+        assert!(prepared.physical.is_none());
+        assert!(prepared.prepared_table_candidates.is_some());
         assert_ne!(second.snapshot, first.snapshot);
+    }
+
+    #[test]
+    fn wal_overlay_matches_online_backup_and_releases_lock_after_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let path = temp.path().join("wal_overlay.sqlite");
+        let connection = create_database(&path, "wal");
+        connection
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let runtime = test_runtime();
+        let initial = import_physical_sqlite_file_state(&runtime, &path, None).unwrap();
+
+        // Grow DB with committed WAL frames
+        connection
+            .execute(
+                "INSERT INTO records (id, payload) VALUES (9999, ?1)",
+                [vec![0xAB_u8; 3_000]],
+            )
+            .unwrap();
+        // Verify overlay matches online backup on every single page
+        let backup = PhysicalSqliteReader::open(&path).unwrap();
+        let locked = LockedPhysicalSqliteReader::open(&path)
+            .unwrap()
+            .expect("WAL overlay should open under shared read lock");
+        assert_eq!(locked.physical.page_count(), backup.page_count());
+        for p in 1..=backup.page_count().to_u32() {
+            let pidx = PageIdx::try_from(p).unwrap();
+            assert!(
+                sqlite_page_bytes_equal(
+                    p,
+                    locked.physical.read_page(pidx).unwrap().as_ref(),
+                    backup.read_page(pidx).unwrap().as_ref(),
+                ),
+                "page {p} mismatch between WAL overlay and online backup"
+            );
+        }
+        drop(locked);
+
+        // Staging must succeed via overlay and release its read lock immediately
+        let (staged, prepared) = prepare_cached_physical_sqlite_file_state(
+            &runtime,
+            &repo,
+            "wal_overlay.sqlite",
+            &path,
+            Some(&initial),
+        )
+        .unwrap();
+        assert!(prepared.physical.is_none());
+        assert_ne!(staged.snapshot, initial.snapshot);
+
+        // Subsequent write on live connection must not be blocked
+        connection
+            .execute(
+                "UPDATE records SET payload = ?1 WHERE id = 9999",
+                [vec![0xCD_u8; 3_000]],
+            )
+            .expect("WAL stage must release read lock immediately");
     }
 
     #[test]

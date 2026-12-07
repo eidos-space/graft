@@ -19,67 +19,47 @@ use graft::snapshot::Snapshot;
 use graft::volume_reader::VolumeRead;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 
-/// Coarse logical status for a `SQLite` snapshot diff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogicalDiffStatus {
-    LogicalChanges,
-    UnsupportedLogicalSurface,
-    FileChangedNoSupportedLogicalChanges,
-}
-
-impl LogicalDiffStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LogicalChanges => "logical_changes",
-            Self::UnsupportedLogicalSurface => "unsupported_logical_surface",
-            Self::FileChangedNoSupportedLogicalChanges => {
-                "file_changed_no_supported_logical_changes"
+macro_rules! str_enum {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $($variant:ident => $label:literal),+ $(,)?
+        }
+    )*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            $vis enum $name { $($variant,)+ }
+            impl $name {
+                pub fn as_str(self) -> &'static str {
+                    match self { $(Self::$variant => $label,)+ }
+                }
             }
-        }
+        )*
+    };
+}
+
+str_enum! {
+    /// Coarse logical status for a `SQLite` snapshot diff.
+    pub enum LogicalDiffStatus {
+        LogicalChanges => "logical_changes",
+        UnsupportedLogicalSurface => "unsupported_logical_surface",
+        FileChangedNoSupportedLogicalChanges => "file_changed_no_supported_logical_changes",
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowLevelDiffCapability {
-    RowidTableRows,
-    PrimaryKeyTableRows,
-    SchemaEntries,
-    OpaqueTableDetection,
-    SemanticInsertKeys,
-}
-
-impl RowLevelDiffCapability {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RowidTableRows => "rowid_table_rows",
-            Self::PrimaryKeyTableRows => "primary_key_table_rows",
-            Self::SchemaEntries => "schema_entries",
-            Self::OpaqueTableDetection => "opaque_table_detection",
-            Self::SemanticInsertKeys => "semantic_insert_keys",
-        }
+    pub enum RowLevelDiffCapability {
+        RowidTableRows => "rowid_table_rows",
+        PrimaryKeyTableRows => "primary_key_table_rows",
+        SchemaEntries => "schema_entries",
+        OpaqueTableDetection => "opaque_table_detection",
+        SemanticInsertKeys => "semantic_insert_keys",
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowLevelDiffLimitationKind {
-    VirtualTable,
-    FtsShadowTable,
-    SqliteInternalTable,
-    IndexBtree,
-    Utf16TextEncoding,
-    GeneratedColumns,
-}
-
-impl RowLevelDiffLimitationKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::VirtualTable => "virtual_table",
-            Self::FtsShadowTable => "fts_shadow_table",
-            Self::SqliteInternalTable => "sqlite_internal_table",
-            Self::IndexBtree => "index_btree",
-            Self::Utf16TextEncoding => "utf16_text_encoding",
-            Self::GeneratedColumns => "generated_columns",
-        }
+    pub enum RowLevelDiffLimitationKind {
+        VirtualTable => "virtual_table",
+        FtsShadowTable => "fts_shadow_table",
+        SqliteInternalTable => "sqlite_internal_table",
+        IndexBtree => "index_btree",
+        Utf16TextEncoding => "utf16_text_encoding",
+        GeneratedColumns => "generated_columns",
     }
 }
 
@@ -408,20 +388,22 @@ pub struct SchemaChange {
     pub kind: SchemaChangeKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaChangeKind {
-    Added,
-    Deleted,
-    Modified,
-}
-
-impl SchemaChangeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Deleted => "deleted",
-            Self::Modified => "modified",
-        }
+str_enum! {
+    pub enum SchemaChangeKind {
+        Added => "added",
+        Deleted => "deleted",
+        Modified => "modified",
+    }
+    pub enum OpaqueChangeKind {
+        Added => "added",
+        Deleted => "deleted",
+        Modified => "modified",
+    }
+    pub enum OpaqueChangeReason {
+        VirtualTable => "virtual_table",
+        FtsShadowTable => "fts_shadow_table",
+        SqliteInternalTable => "sqlite_internal_table",
+        IndexBtree => "index_btree",
     }
 }
 
@@ -433,41 +415,7 @@ pub struct OpaqueChange {
     pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpaqueChangeKind {
-    Added,
-    Deleted,
-    Modified,
-}
-
-impl OpaqueChangeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Deleted => "deleted",
-            Self::Modified => "modified",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpaqueChangeReason {
-    VirtualTable,
-    FtsShadowTable,
-    SqliteInternalTable,
-    IndexBtree,
-}
-
 impl OpaqueChangeReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::VirtualTable => "virtual_table",
-            Self::FtsShadowTable => "fts_shadow_table",
-            Self::SqliteInternalTable => "sqlite_internal_table",
-            Self::IndexBtree => "index_btree",
-        }
-    }
-
     fn limitation_kind(self) -> RowLevelDiffLimitationKind {
         match self {
             Self::VirtualTable => RowLevelDiffLimitationKind::VirtualTable,
@@ -682,19 +630,19 @@ impl RowLevelDiff {
             }
             report.push('\n');
 
-            // Show detailed changes
             for change in &table.changes {
                 match change {
                     RowChange::Insert { rowid, row } => {
-                        report.push_str(&format!("  + rowid {}: {:?}\n", rowid, row.values));
+                        report.push_str(&format!("  + rowid {rowid}: {:?}\n", row.values));
                     }
                     RowChange::Delete { rowid, row } => {
-                        report.push_str(&format!("  - rowid {}: {:?}\n", rowid, row.values));
+                        report.push_str(&format!("  - rowid {rowid}: {:?}\n", row.values));
                     }
                     RowChange::Update { rowid, old_row, new_row } => {
-                        report.push_str(&format!("  ~ rowid {rowid}:\n"));
-                        report.push_str(&format!("    old: {:?}\n", old_row.values));
-                        report.push_str(&format!("    new: {:?}\n", new_row.values));
+                        report.push_str(&format!(
+                            "  ~ rowid {rowid}:\n    old: {:?}\n    new: {:?}\n",
+                            old_row.values, new_row.values
+                        ));
                     }
                     RowChange::PrimaryKeyInsert { key, row } => {
                         report.push_str(&format!(
@@ -711,9 +659,12 @@ impl RowLevelDiff {
                         ));
                     }
                     RowChange::PrimaryKeyUpdate { key, old_row, new_row } => {
-                        report.push_str(&format!("  ~ key {}:\n", format_primary_key(key)));
-                        report.push_str(&format!("    old: {:?}\n", old_row.values));
-                        report.push_str(&format!("    new: {:?}\n", new_row.values));
+                        report.push_str(&format!(
+                            "  ~ key {}:\n    old: {:?}\n    new: {:?}\n",
+                            format_primary_key(key),
+                            old_row.values,
+                            new_row.values
+                        ));
                     }
                 }
             }
@@ -870,7 +821,30 @@ pub fn bounded_row_level_diff_readers(
     to_lsn: LSN,
     mode: &BoundedRowDiffMode,
 ) -> Result<BoundedRowLevelDiff, graft::err::GraftErr> {
-    bounded_row_diff_from_readers(from_reader, to_reader, from_lsn, to_lsn, mode, None)
+    bounded_row_diff_from_readers(from_reader, to_reader, from_lsn, to_lsn, mode, None, None)
+}
+
+/// Computes a bounded row diff when the caller already has a conservative set of changed page
+/// numbers (for example, from Fjall snapshot page origins, a WAL overlay, or a verified page-hash
+/// index). Ordinary rowid tables with unchanged B-tree topology decode only the changed leaf pages.
+pub fn bounded_row_level_diff_readers_with_candidates(
+    from_reader: &dyn VolumeRead,
+    to_reader: &dyn VolumeRead,
+    from_lsn: LSN,
+    to_lsn: LSN,
+    mode: &BoundedRowDiffMode,
+    summary_tables: Option<&BTreeSet<String>>,
+    candidate_pages: Option<&BTreeSet<u32>>,
+) -> Result<BoundedRowLevelDiff, graft::err::GraftErr> {
+    bounded_row_diff_from_readers(
+        from_reader,
+        to_reader,
+        from_lsn,
+        to_lsn,
+        mode,
+        summary_tables,
+        candidate_pages,
+    )
 }
 
 /// Computes a summary after a worktree page comparison has already narrowed the candidate tables.
@@ -889,6 +863,7 @@ pub fn bounded_row_level_diff_readers_for_summary_tables(
         to_lsn,
         &BoundedRowDiffMode::Summary,
         Some(tables),
+        None,
     )
 }
 
@@ -963,6 +938,101 @@ pub fn rowid_table_summaries_for_tables(
     Ok(Some(summaries))
 }
 
+struct PreparedDiffContext<'a> {
+    needs_materialized_schema: bool,
+    from_scanner: TableScanner<'a>,
+    to_scanner: TableScanner<'a>,
+    materialized: Option<MaterializedPair>,
+    from_master: Vec<MasterEntry>,
+    to_master: Vec<MasterEntry>,
+    schema_changes: Vec<SchemaChange>,
+    ignored_table_infos: BTreeMap<String, IgnoredTable>,
+    ignored_tables: HashSet<String>,
+    limitations: Vec<RowLevelDiffLimitation>,
+}
+
+impl<'a> PreparedDiffContext<'a> {
+    fn new(
+        from_reader: &'a dyn VolumeRead,
+        to_reader: &'a dyn VolumeRead,
+        table_filter: Option<&str>,
+        bounded: bool,
+    ) -> Result<Self, graft::err::GraftErr> {
+        let native_page_size = PAGESIZE.as_u32();
+        let needs_materialized_schema = sqlite_page_size(from_reader)? != native_page_size
+            || sqlite_page_size(to_reader)? != native_page_size;
+        let from_scanner = TableScanner::new(from_reader).map_err(|error| {
+            graft::err::LogicalErr::Other(format!("Failed to parse source B-tree: {error:?}"))
+        })?;
+        let to_scanner = TableScanner::new(to_reader).map_err(|error| {
+            graft::err::LogicalErr::Other(format!("Failed to parse target B-tree: {error:?}"))
+        })?;
+        let materialized = needs_materialized_schema
+            .then(|| MaterializedPair::new(from_reader, to_reader))
+            .transpose()?;
+        let (from_master, to_master) =
+            bounded_master_tables(&from_scanner, &to_scanner, materialized.as_ref())?;
+        let mut schema_changes = diff_schema_entries(&from_master, &to_master);
+        if let Some(table) = table_filter {
+            schema_changes.retain(|change| {
+                change.name == table
+                    || (!bounded
+                        && from_master
+                            .iter()
+                            .chain(to_master.iter())
+                            .any(|entry| entry.name == change.name && entry.table_name == table))
+            });
+        }
+        let mut ignored_table_infos = ignored_row_diff_table_infos(&from_master, &to_master);
+        if !bounded && let Some(table) = table_filter {
+            ignored_table_infos.retain(|name, info| {
+                name == table || info.owner.as_deref().is_some_and(|owner| owner == table)
+            });
+        }
+        let mut limitations = diff_parser_limitations(&from_scanner, &to_scanner);
+        limitations.extend(ignored_table_infos.values().map(|table| {
+            RowLevelDiffLimitation::new(table.reason.limitation_kind(), Some(table.name.clone()))
+        }));
+        limitations.extend(
+            generated_column_limitations(&from_master, &to_master)
+                .into_iter()
+                .filter(|limitation| {
+                    bounded
+                        || table_filter.is_none()
+                        || limitation.subject.as_deref() == table_filter
+                }),
+        );
+        dedupe_limitations(&mut limitations);
+        let ignored_tables: HashSet<String> = ignored_table_infos.keys().cloned().collect();
+        Ok(Self {
+            needs_materialized_schema,
+            from_scanner,
+            to_scanner,
+            materialized,
+            from_master,
+            to_master,
+            schema_changes,
+            ignored_table_infos,
+            ignored_tables,
+            limitations,
+        })
+    }
+
+    fn ensure_materialized(
+        &mut self,
+        from_reader: &dyn VolumeRead,
+        to_reader: &dyn VolumeRead,
+    ) -> Result<&MaterializedPair, graft::err::GraftErr> {
+        if self.materialized.is_none() {
+            self.materialized = Some(MaterializedPair::new(from_reader, to_reader)?);
+        }
+        Ok(self
+            .materialized
+            .as_ref()
+            .expect("materialized pair initialized"))
+    }
+}
+
 fn bounded_row_diff_from_readers(
     from_reader: &dyn VolumeRead,
     to_reader: &dyn VolumeRead,
@@ -970,53 +1040,31 @@ fn bounded_row_diff_from_readers(
     to_lsn: LSN,
     mode: &BoundedRowDiffMode,
     summary_tables: Option<&BTreeSet<String>>,
+    candidate_pages: Option<&BTreeSet<u32>>,
 ) -> Result<BoundedRowLevelDiff, graft::err::GraftErr> {
-    let native_page_size = PAGESIZE.as_u32();
-    let needs_materialized_schema = sqlite_page_size(from_reader)? != native_page_size
-        || sqlite_page_size(to_reader)? != native_page_size;
-    let from_scanner = TableScanner::new(from_reader).map_err(|error| {
-        graft::err::LogicalErr::Other(format!("Failed to parse source B-tree: {error:?}"))
-    })?;
-    let to_scanner = TableScanner::new(to_reader).map_err(|error| {
-        graft::err::LogicalErr::Other(format!("Failed to parse target B-tree: {error:?}"))
-    })?;
-    let mut materialized = needs_materialized_schema
-        .then(|| MaterializedPair::new(from_reader, to_reader))
-        .transpose()?;
-    let (from_master, to_master) =
-        bounded_master_tables(&from_scanner, &to_scanner, materialized.as_ref())?;
     let requested_table = match mode {
         BoundedRowDiffMode::Summary => None,
         BoundedRowDiffMode::Rows { table, .. } => Some(table.as_str()),
     };
-    let mut schema_changes = diff_schema_entries(&from_master, &to_master);
-    if let Some(table) = requested_table {
-        schema_changes.retain(|change| change.name == table);
-    }
-    let ignored_table_infos = ignored_row_diff_table_infos(&from_master, &to_master);
-    let ignored_tables: HashSet<String> = ignored_table_infos.keys().cloned().collect();
-    let mut limitations = diff_parser_limitations(&from_scanner, &to_scanner);
-    limitations.extend(ignored_table_infos.values().map(|table| {
-        RowLevelDiffLimitation::new(table.reason.limitation_kind(), Some(table.name.clone()))
-    }));
-    limitations.extend(generated_column_limitations(&from_master, &to_master));
-    dedupe_limitations(&mut limitations);
-    let opaque_changes = diff_opaque_tables_bounded(
+    let mut ctx = PreparedDiffContext::new(from_reader, to_reader, requested_table, true)?;
+    let opaque_changes = diff_opaque_tables(
         from_reader,
         to_reader,
-        &from_master,
-        &to_master,
-        &ignored_table_infos,
+        &ctx.from_master,
+        &ctx.to_master,
+        &ctx.ignored_table_infos,
         requested_table,
+        true,
     );
 
     let mut table_names = BTreeSet::new();
-    for entry in from_master.iter().chain(&to_master) {
-        if is_diffable_table(entry, &ignored_tables)
+    for entry in ctx.from_master.iter().chain(&ctx.to_master) {
+        if is_diffable_table(entry, &ctx.ignored_tables)
             && requested_table.is_none_or(|table| entry.name == table)
             && summary_tables.is_none_or(|tables| {
                 tables.contains(&entry.name)
-                    || schema_changes
+                    || ctx
+                        .schema_changes
                         .iter()
                         .any(|change| change.name == entry.name)
             })
@@ -1036,14 +1084,19 @@ fn bounded_row_diff_from_readers(
 
     for table_name in table_names {
         bounded_cancellation_checkpoint()?;
-        let from_entry = from_master
+        let from_entry = ctx
+            .from_master
             .iter()
-            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ignored_tables));
-        let to_entry = to_master
+            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ctx.ignored_tables))
+            .cloned();
+        let to_entry = ctx
+            .to_master
             .iter()
-            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ignored_tables));
+            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ctx.ignored_tables))
+            .cloned();
         let entry = to_entry
-            .or(from_entry)
+            .as_ref()
+            .or(from_entry.as_ref())
             .expect("bounded table exists in one side");
         let column_infos = entry.parse_columns();
         let columns = column_infos
@@ -1052,31 +1105,36 @@ fn bounded_row_diff_from_readers(
             .collect();
         let rowid_alias = rowid_alias_column(&column_infos);
         let generated_columns = generated_columns(&column_infos);
-        let without_rowid = from_entry.is_some_and(is_without_rowid_table)
-            || to_entry.is_some_and(is_without_rowid_table);
-        let direct_primary_key = !needs_materialized_schema
+        let without_rowid = from_entry.as_ref().is_some_and(is_without_rowid_table)
+            || to_entry.as_ref().is_some_and(is_without_rowid_table);
+        let direct_primary_key = !ctx.needs_materialized_schema
             && without_rowid
-            && compatible_without_rowid_layouts(from_entry, to_entry).is_some();
-        let needs_sqlite_rows = needs_materialized_schema || (without_rowid && !direct_primary_key);
+            && compatible_without_rowid_layouts(from_entry.as_ref(), to_entry.as_ref()).is_some();
+        let needs_sqlite_rows =
+            ctx.needs_materialized_schema || (without_rowid && !direct_primary_key);
         let page = if needs_sqlite_rows {
             used_materialized_compat = true;
-            if materialized.is_none() {
-                materialized = Some(MaterializedPair::new(from_reader, to_reader)?);
-            }
-            bounded_materialized_table(
-                materialized
-                    .as_ref()
-                    .expect("materialized pair initialized"),
-                from_entry,
-                to_entry,
-                mode,
-            )?
+            let pair = ctx.ensure_materialized(from_reader, to_reader)?;
+            bounded_materialized_table(pair, from_entry.as_ref(), to_entry.as_ref(), mode)?
         } else if direct_primary_key {
             used_primary_key_stream = true;
-            bounded_without_rowid_table(from_reader, to_reader, from_entry, to_entry, mode)?
+            bounded_without_rowid_table(
+                from_reader,
+                to_reader,
+                from_entry.as_ref(),
+                to_entry.as_ref(),
+                mode,
+            )?
         } else {
             used_rowid_stream = true;
-            bounded_rowid_table(from_reader, to_reader, from_entry, to_entry, mode)?
+            bounded_rowid_table(
+                from_reader,
+                to_reader,
+                from_entry.as_ref(),
+                to_entry.as_ref(),
+                mode,
+                candidate_pages,
+            )?
         };
         rows_scanned = rows_scanned.saturating_add(page.rows_scanned);
         if matches!(mode, BoundedRowDiffMode::Summary)
@@ -1112,10 +1170,10 @@ fn bounded_row_diff_from_readers(
         from_lsn,
         to_lsn,
         analysis: RowLevelDiffAnalysis {
-            limitations,
+            limitations: ctx.limitations,
             ..RowLevelDiffAnalysis::default()
         },
-        schema_changes,
+        schema_changes: ctx.schema_changes,
         summaries,
         table_changes,
         opaque_changes,
@@ -1162,72 +1220,7 @@ fn bounded_master_tables(
     ))
 }
 
-fn diff_opaque_tables_bounded(
-    from_reader: &dyn VolumeRead,
-    to_reader: &dyn VolumeRead,
-    from_master: &[MasterEntry],
-    to_master: &[MasterEntry],
-    ignored_tables: &BTreeMap<String, IgnoredTable>,
-    table_filter: Option<&str>,
-) -> Vec<OpaqueChange> {
-    let mut changes = Vec::new();
-    for (name, info) in ignored_tables {
-        if table_filter.is_some_and(|table| name != table && info.owner.as_deref() != Some(table)) {
-            continue;
-        }
-        let from_entry = from_master.iter().find(|entry| entry.name == *name);
-        let to_entry = to_master.iter().find(|entry| entry.name == *name);
-        let change = match (from_entry, to_entry) {
-            (None, None) => None,
-            (None, Some(_)) => Some(OpaqueChangeKind::Added),
-            (Some(_), None) => Some(OpaqueChangeKind::Deleted),
-            (Some(from), Some(to))
-                if from.entry_type != to.entry_type
-                    || from.table_name != to.table_name
-                    || from.sql != to.sql =>
-            {
-                Some(OpaqueChangeKind::Modified)
-            }
-            (Some(from), Some(to)) if from.root_page == 0 || to.root_page == 0 => None,
-            (Some(from), Some(to)) => {
-                let changed = (|| {
-                    let from_scanner = TableScanner::new(from_reader).map_err(|error| {
-                        graft::err::LogicalErr::Other(format!(
-                            "Failed to scan opaque source table: {error}"
-                        ))
-                    })?;
-                    let to_scanner = TableScanner::new(to_reader).map_err(|error| {
-                        graft::err::LogicalErr::Other(format!(
-                            "Failed to scan opaque target table: {error}"
-                        ))
-                    })?;
-                    changed_table_leaf_pages(
-                        from_reader,
-                        to_reader,
-                        &from_scanner,
-                        &to_scanner,
-                        from,
-                        to,
-                    )
-                })();
-                match changed {
-                    Ok(Some(pages)) => (!pages.is_empty()).then_some(OpaqueChangeKind::Modified),
-                    Ok(None) | Err(_) => Some(OpaqueChangeKind::Modified),
-                }
-            }
-        };
-        if let Some(change) = change {
-            changes.push(OpaqueChange {
-                name: info.name.clone(),
-                change,
-                reason: info.reason,
-                owner: info.owner.clone(),
-            });
-        }
-    }
-    changes
-}
-
+#[derive(Default)]
 struct BoundedTablePage {
     inserts: usize,
     deletes: usize,
@@ -1237,6 +1230,35 @@ struct BoundedTablePage {
     changes: Vec<RowChange>,
     has_more: bool,
     next_offset: Option<usize>,
+}
+
+impl BoundedTablePage {
+    /// Records one change into summary counts and optional bounded row page.
+    /// Returns `true` when the requested page limit has been reached and caller should stop.
+    fn record_change(
+        &mut self,
+        change: RowChange,
+        mode: &BoundedRowDiffMode,
+        change_index: &mut usize,
+    ) -> bool {
+        match &change {
+            RowChange::Insert { .. } | RowChange::PrimaryKeyInsert { .. } => self.inserts += 1,
+            RowChange::Delete { .. } | RowChange::PrimaryKeyDelete { .. } => self.deletes += 1,
+            RowChange::Update { .. } | RowChange::PrimaryKeyUpdate { .. } => self.updates += 1,
+        }
+        if let BoundedRowDiffMode::Rows { offset, limit, .. } = *mode
+            && *change_index >= offset
+        {
+            if self.changes.len() == limit {
+                self.has_more = true;
+                self.next_offset = Some(offset.saturating_add(limit));
+                return true;
+            }
+            self.changes.push(change);
+        }
+        *change_index = change_index.saturating_add(1);
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1567,18 +1589,8 @@ fn bounded_without_rowid_table(
     let mut to_row =
         next_bounded_primary_key_row(&mut to_stream, layouts.to.as_ref(), &layouts.output_columns)?;
     let mut page = BoundedTablePage {
-        inserts: 0,
-        deletes: 0,
-        updates: 0,
-        rows_scanned: 0,
         primary_key_columns: layouts.primary_key_columns.clone(),
-        changes: Vec::new(),
-        has_more: false,
-        next_offset: None,
-    };
-    let (offset, limit) = match mode {
-        BoundedRowDiffMode::Summary => (usize::MAX, 0),
-        BoundedRowDiffMode::Rows { offset, limit, .. } => (*offset, *limit),
+        ..Default::default()
     };
     let mut change_index = 0_usize;
     while from_row.is_some() || to_row.is_some() {
@@ -1676,21 +1688,9 @@ fn bounded_without_rowid_table(
             (None, None) => None,
         };
         let Some(change) = change else { continue };
-        match &change {
-            RowChange::PrimaryKeyInsert { .. } => page.inserts += 1,
-            RowChange::PrimaryKeyDelete { .. } => page.deletes += 1,
-            RowChange::PrimaryKeyUpdate { .. } => page.updates += 1,
-            _ => unreachable!("WITHOUT ROWID stream only produces primary-key changes"),
+        if page.record_change(change, mode, &mut change_index) {
+            break;
         }
-        if !matches!(mode, BoundedRowDiffMode::Summary) && change_index >= offset {
-            if page.changes.len() == limit {
-                page.has_more = true;
-                page.next_offset = Some(offset.saturating_add(limit));
-                break;
-            }
-            page.changes.push(change);
-        }
-        change_index = change_index.saturating_add(1);
     }
     Ok(page)
 }
@@ -1802,18 +1802,7 @@ fn bounded_without_rowid_changed_pages(
     )?;
     let rows_scanned = from_rows.len().saturating_add(to_rows.len());
     let all_changes = diff_sqlite_rows(from_rows, to_rows);
-    let inserts = all_changes
-        .iter()
-        .filter(|change| matches!(change, RowChange::PrimaryKeyInsert { .. }))
-        .count();
-    let deletes = all_changes
-        .iter()
-        .filter(|change| matches!(change, RowChange::PrimaryKeyDelete { .. }))
-        .count();
-    let updates = all_changes
-        .iter()
-        .filter(|change| matches!(change, RowChange::PrimaryKeyUpdate { .. }))
-        .count();
+    let (inserts, deletes, updates) = count_changes(&all_changes);
     let (changes, has_more, next_offset) = match mode {
         BoundedRowDiffMode::Summary => (Vec::new(), false, None),
         BoundedRowDiffMode::Rows { offset, limit, .. } => {
@@ -1894,13 +1883,206 @@ fn next_bounded_primary_key_row(
         .transpose()
 }
 
+fn try_bounded_rowid_changed_leaves(
+    from_reader: &dyn VolumeRead,
+    to_reader: &dyn VolumeRead,
+    from: &MasterEntry,
+    to: &MasterEntry,
+    mode: &BoundedRowDiffMode,
+    candidates: &BTreeSet<u32>,
+) -> Result<Option<BoundedTablePage>, graft::err::GraftErr> {
+    let Ok(from_scanner) = TableScanner::new(from_reader) else {
+        return Ok(None);
+    };
+    let Ok(to_scanner) = TableScanner::new(to_reader) else {
+        return Ok(None);
+    };
+    let Ok((from_interior, from_leaves)) = from_scanner.table_btree_pages(from.root_page) else {
+        return Ok(None);
+    };
+    let to_interior = if from.root_page == to.root_page
+        && !from_interior.is_empty()
+        && from_interior.is_disjoint(candidates)
+    {
+        &from_interior
+    } else {
+        let Ok((to_int, to_leaves)) = to_scanner.table_btree_pages(to.root_page) else {
+            return Ok(None);
+        };
+        if from_leaves != to_leaves {
+            return Ok(None);
+        }
+        // Check overflow safety with to_int directly
+        let from_leaf_set: HashSet<u32> = from_leaves.iter().copied().collect();
+        let has_external_candidate = candidates.iter().copied().any(|p| {
+            p > 1
+                && !from_leaf_set.contains(&p)
+                && !from_interior.contains(&p)
+                && !to_int.contains(&p)
+        });
+        if has_external_candidate {
+            return Ok(None);
+        }
+        if from_leaves.len() <= 1 {
+            return diff_bounded_rowid_leaf_subset(
+                &from_scanner,
+                &to_scanner,
+                &from_leaves,
+                candidates,
+                mode,
+            );
+        }
+        // Interior pages changed (e.g. VACUUM or B-tree rebalance): rows may have moved across
+        // candidate leaf pages, so compare across the union of candidate leaves by rowid.
+        let candidate_leaves: Vec<u32> = from_leaves
+            .iter()
+            .copied()
+            .filter(|p| candidates.contains(p))
+            .collect();
+        if candidate_leaves.len() > 256 {
+            return Ok(None);
+        }
+        return diff_bounded_rowid_merged_leaves(
+            &from_scanner,
+            &to_scanner,
+            &candidate_leaves,
+            mode,
+        );
+    };
+
+    let from_leaf_set: HashSet<u32> = from_leaves.iter().copied().collect();
+    let has_external_candidate = candidates.iter().copied().any(|p| {
+        p > 1
+            && !from_leaf_set.contains(&p)
+            && !from_interior.contains(&p)
+            && !to_interior.contains(&p)
+    });
+    if has_external_candidate {
+        return Ok(None);
+    }
+    diff_bounded_rowid_leaf_subset(&from_scanner, &to_scanner, &from_leaves, candidates, mode)
+}
+
+fn merge_sorted_rowid_vecs(
+    from_rows: Vec<(i64, Record)>,
+    to_rows: Vec<(i64, Record)>,
+    mode: &BoundedRowDiffMode,
+    page: &mut BoundedTablePage,
+    change_index: &mut usize,
+) -> bool {
+    let mut from_iter = from_rows.into_iter().peekable();
+    let mut to_iter = to_rows.into_iter().peekable();
+    while from_iter.peek().is_some() || to_iter.peek().is_some() {
+        let change = match (
+            from_iter.peek().map(|(k, _)| *k),
+            to_iter.peek().map(|(k, _)| *k),
+        ) {
+            (Some(fk), Some(tk)) if fk == tk => {
+                let (_, old_row) = from_iter.next().expect("peeked");
+                let (_, new_row) = to_iter.next().expect("peeked");
+                page.rows_scanned = page.rows_scanned.saturating_add(2);
+                (old_row != new_row).then_some(RowChange::Update { rowid: fk, old_row, new_row })
+            }
+            (Some(fk), Some(tk)) if fk < tk => {
+                let (_, row) = from_iter.next().expect("peeked");
+                page.rows_scanned = page.rows_scanned.saturating_add(1);
+                Some(RowChange::Delete { rowid: fk, row })
+            }
+            (Some(_), Some(tk)) => {
+                let (_, row) = to_iter.next().expect("peeked");
+                page.rows_scanned = page.rows_scanned.saturating_add(1);
+                Some(RowChange::Insert { rowid: tk, row })
+            }
+            (Some(fk), None) => {
+                let (_, row) = from_iter.next().expect("peeked");
+                page.rows_scanned = page.rows_scanned.saturating_add(1);
+                Some(RowChange::Delete { rowid: fk, row })
+            }
+            (None, Some(tk)) => {
+                let (_, row) = to_iter.next().expect("peeked");
+                page.rows_scanned = page.rows_scanned.saturating_add(1);
+                Some(RowChange::Insert { rowid: tk, row })
+            }
+            (None, None) => None,
+        };
+        let Some(change) = change else { continue };
+        if page.record_change(change, mode, change_index) {
+            return true;
+        }
+    }
+    false
+}
+
+fn diff_bounded_rowid_merged_leaves(
+    from_scanner: &TableScanner<'_>,
+    to_scanner: &TableScanner<'_>,
+    candidate_leaves: &[u32],
+    mode: &BoundedRowDiffMode,
+) -> Result<Option<BoundedTablePage>, graft::err::GraftErr> {
+    bounded_cancellation_checkpoint()?;
+    let Ok(from_rows_map) = from_scanner.read_rows_from_leaf_pages(candidate_leaves) else {
+        return Ok(None);
+    };
+    bounded_cancellation_checkpoint()?;
+    let Ok(to_rows_map) = to_scanner.read_rows_from_leaf_pages(candidate_leaves) else {
+        return Ok(None);
+    };
+    let mut from_rows: Vec<(i64, Record)> = from_rows_map.into_iter().collect();
+    from_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+    let mut to_rows: Vec<(i64, Record)> = to_rows_map.into_iter().collect();
+    to_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+    let mut page = BoundedTablePage::default();
+    let mut change_index = 0_usize;
+    let _ = merge_sorted_rowid_vecs(from_rows, to_rows, mode, &mut page, &mut change_index);
+    Ok(Some(page))
+}
+
+fn diff_bounded_rowid_leaf_subset(
+    from_scanner: &TableScanner<'_>,
+    to_scanner: &TableScanner<'_>,
+    ordered_leaves: &[u32],
+    candidates: &BTreeSet<u32>,
+    mode: &BoundedRowDiffMode,
+) -> Result<Option<BoundedTablePage>, graft::err::GraftErr> {
+    let mut page = BoundedTablePage::default();
+    let mut change_index = 0_usize;
+
+    for &leaf_page in ordered_leaves {
+        if !candidates.contains(&leaf_page) {
+            continue;
+        }
+        bounded_cancellation_checkpoint()?;
+        let Ok(from_rows_map) = from_scanner.read_rows_from_leaf_pages(&[leaf_page]) else {
+            return Ok(None);
+        };
+        let Ok(to_rows_map) = to_scanner.read_rows_from_leaf_pages(&[leaf_page]) else {
+            return Ok(None);
+        };
+        let mut from_rows: Vec<(i64, Record)> = from_rows_map.into_iter().collect();
+        from_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+        let mut to_rows: Vec<(i64, Record)> = to_rows_map.into_iter().collect();
+        to_rows.sort_unstable_by_key(|(rowid, _)| *rowid);
+        if merge_sorted_rowid_vecs(from_rows, to_rows, mode, &mut page, &mut change_index) {
+            return Ok(Some(page));
+        }
+    }
+    Ok(Some(page))
+}
+
 fn bounded_rowid_table(
     from_reader: &dyn VolumeRead,
     to_reader: &dyn VolumeRead,
     from_entry: Option<&MasterEntry>,
     to_entry: Option<&MasterEntry>,
     mode: &BoundedRowDiffMode,
+    candidate_pages: Option<&BTreeSet<u32>>,
 ) -> Result<BoundedTablePage, graft::err::GraftErr> {
+    if let (Some(from), Some(to), Some(candidates)) = (from_entry, to_entry, candidate_pages)
+        && let Some(page) =
+            try_bounded_rowid_changed_leaves(from_reader, to_reader, from, to, mode, candidates)?
+    {
+        return Ok(page);
+    }
     if matches!(mode, BoundedRowDiffMode::Summary) {
         let from_count = from_entry
             .map(|entry| TableScanner::new(from_reader)?.count_table_rows(entry.root_page))
@@ -1943,20 +2125,7 @@ fn bounded_rowid_table(
         })?;
     let mut from_row = next_bounded_row(&mut from_stream)?;
     let mut to_row = next_bounded_row(&mut to_stream)?;
-    let mut page = BoundedTablePage {
-        inserts: 0,
-        deletes: 0,
-        updates: 0,
-        rows_scanned: 0,
-        primary_key_columns: Vec::new(),
-        changes: Vec::new(),
-        has_more: false,
-        next_offset: None,
-    };
-    let (offset, limit) = match mode {
-        BoundedRowDiffMode::Summary => (usize::MAX, 0),
-        BoundedRowDiffMode::Rows { offset, limit, .. } => (*offset, *limit),
-    };
+    let mut page = BoundedTablePage::default();
     let mut change_index = 0_usize;
     while from_row.is_some() || to_row.is_some() {
         if page.rows_scanned.is_multiple_of(1_024) {
@@ -1998,21 +2167,9 @@ fn bounded_rowid_table(
             (None, None) => None,
         };
         let Some(change) = change else { continue };
-        match &change {
-            RowChange::Insert { .. } => page.inserts += 1,
-            RowChange::Delete { .. } => page.deletes += 1,
-            RowChange::Update { .. } => page.updates += 1,
-            _ => unreachable!("rowid stream only produces rowid changes"),
+        if page.record_change(change, mode, &mut change_index) {
+            break;
         }
-        if !matches!(mode, BoundedRowDiffMode::Summary) && change_index >= offset {
-            if page.changes.len() == limit {
-                page.has_more = true;
-                page.next_offset = Some(offset.saturating_add(limit));
-                break;
-            }
-            page.changes.push(change);
-        }
-        change_index = change_index.saturating_add(1);
     }
     Ok(page)
 }
@@ -2075,24 +2232,18 @@ fn bounded_materialized_table(
     let mut identities = BTreeSet::new();
     identities.extend(from_rows.keys().cloned());
     identities.extend(to_rows.keys().cloned());
-    let (offset, limit) = match mode {
-        BoundedRowDiffMode::Summary => (usize::MAX, 0),
-        BoundedRowDiffMode::Rows { offset, limit, .. } => (*offset, *limit),
+    let mut page = BoundedTablePage {
+        primary_key_columns,
+        ..Default::default()
     };
-    let mut inserts = 0_usize;
-    let mut deletes = 0_usize;
-    let mut updates = 0_usize;
-    let mut rows_scanned = 0_usize;
     let mut change_index = 0_usize;
-    let mut changes = Vec::with_capacity(limit);
-    let mut has_more = false;
     for identity in identities {
-        if rows_scanned.is_multiple_of(1_024) {
+        if page.rows_scanned.is_multiple_of(1_024) {
             bounded_cancellation_checkpoint()?;
         }
         let old_row = from_rows.remove(&identity);
         let new_row = to_rows.remove(&identity);
-        rows_scanned += usize::from(old_row.is_some()) + usize::from(new_row.is_some());
+        page.rows_scanned += usize::from(old_row.is_some()) + usize::from(new_row.is_some());
         let change = match (old_row, new_row, identity) {
             (Some(old_row), Some(new_row), RowIdentity::Rowid(rowid)) if old_row != new_row => {
                 Some(RowChange::Update { rowid, old_row, new_row })
@@ -2110,31 +2261,13 @@ fn bounded_materialized_table(
             }
             _ => None,
         };
-        let Some(change) = change else { continue };
-        match &change {
-            RowChange::Insert { .. } | RowChange::PrimaryKeyInsert { .. } => inserts += 1,
-            RowChange::Delete { .. } | RowChange::PrimaryKeyDelete { .. } => deletes += 1,
-            RowChange::Update { .. } | RowChange::PrimaryKeyUpdate { .. } => updates += 1,
+        if let Some(change) = change
+            && page.record_change(change, mode, &mut change_index)
+        {
+            break;
         }
-        if !matches!(mode, BoundedRowDiffMode::Summary) && change_index >= offset {
-            if changes.len() == limit {
-                has_more = true;
-                break;
-            }
-            changes.push(change);
-        }
-        change_index = change_index.saturating_add(1);
     }
-    Ok(BoundedTablePage {
-        inserts,
-        deletes,
-        updates,
-        rows_scanned,
-        primary_key_columns,
-        changes,
-        has_more,
-        next_offset: has_more.then_some(offset.saturating_add(limit)),
-    })
+    Ok(page)
 }
 
 fn materialized_table_count(
@@ -2255,11 +2388,12 @@ impl MaterializedSnapshot {
             ))
         })?;
         let path = directory.path().join("snapshot.sqlite");
-        let mut file = File::create(&path).map_err(|error| {
+        let raw_file = File::create(&path).map_err(|error| {
             graft::err::LogicalErr::Other(format!(
                 "Failed to create temporary {label} SQLite file: {error}"
             ))
         })?;
+        let mut file = std::io::BufWriter::with_capacity(256 * 1024, raw_file);
         for page_number in 1..=reader.page_count().to_u32() {
             if page_number.is_multiple_of(1_024) {
                 bounded_cancellation_checkpoint()?;
@@ -2274,11 +2408,23 @@ impl MaterializedSnapshot {
                     "Failed to read page {page_number} from {label} SQLite snapshot: {error}"
                 ))
             })?;
-            file.write_all(page.as_ref()).map_err(|error| {
-                graft::err::LogicalErr::Other(format!(
-                    "Failed to materialize {label} SQLite snapshot: {error}"
-                ))
-            })?;
+            let bytes = page.as_ref();
+            if page_number == 1 && bytes.len() >= 20 && bytes[18..20] == [2, 2] {
+                let mut normalized = bytes.to_vec();
+                normalized[18] = 1;
+                normalized[19] = 1;
+                file.write_all(&normalized).map_err(|error| {
+                    graft::err::LogicalErr::Other(format!(
+                        "Failed to materialize {label} SQLite snapshot: {error}"
+                    ))
+                })?;
+            } else {
+                file.write_all(bytes).map_err(|error| {
+                    graft::err::LogicalErr::Other(format!(
+                        "Failed to materialize {label} SQLite snapshot: {error}"
+                    ))
+                })?;
+            }
         }
         file.flush().map_err(|error| {
             graft::err::LogicalErr::Other(format!(
@@ -2372,122 +2518,48 @@ fn row_level_diff_from_readers(
     table_filter: Option<&str>,
     page_candidates: Option<&BTreeSet<u32>>,
 ) -> Result<RowLevelDiff, graft::err::GraftErr> {
-    let native_page_size = PAGESIZE.as_u32();
-    let needs_materialized_schema = sqlite_page_size(from_reader)? != native_page_size
-        || sqlite_page_size(to_reader)? != native_page_size;
-
-    // The direct parser is the fast path for Graft-sized SQLite pages. SQLite itself is the
-    // compatibility path for other legal page sizes and index-organized WITHOUT ROWID tables.
-    let from_scanner = TableScanner::new(from_reader).map_err(|e| {
-        tracing::error!("Failed to create source scanner: {:?}", e);
-        graft::err::LogicalErr::Other(format!("Failed to parse source B-tree: {e:?}"))
-    })?;
-    let to_scanner = TableScanner::new(to_reader).map_err(|e| {
-        graft::err::LogicalErr::Other(format!("Failed to parse target B-tree: {e:?}"))
-    })?;
-
-    let mut materialized = needs_materialized_schema
-        .then(|| MaterializedPair::new(from_reader, to_reader))
-        .transpose()?;
-    let (from_master, to_master) = if let Some(pair) = materialized.as_ref() {
-        (
-            read_master_table_sqlite(&pair.from.connection, "source")?,
-            read_master_table_sqlite(&pair.to.connection, "target")?,
-        )
-    } else {
-        (
-            from_scanner.read_master_table().map_err(|e| {
-                graft::err::LogicalErr::Other(format!("Failed to read source schema: {e:?}"))
-            })?,
-            to_scanner.read_master_table().map_err(|e| {
-                graft::err::LogicalErr::Other(format!("Failed to read target schema: {e:?}"))
-            })?,
-        )
-    };
-
-    // Compare schema and tables
-    let mut schema_changes = diff_schema_entries(&from_master, &to_master);
-    if let Some(table) = table_filter {
-        schema_changes.retain(|change| {
-            change.name == table
-                || from_master
-                    .iter()
-                    .chain(to_master.iter())
-                    .any(|entry| entry.name == change.name && entry.table_name == table)
-        });
-    }
+    let mut ctx = PreparedDiffContext::new(from_reader, to_reader, table_filter, false)?;
     let mut table_changes = Vec::new();
-    let mut limitations = diff_parser_limitations(&from_scanner, &to_scanner);
-
-    // Collect all table names
-    let mut ignored_table_infos = ignored_row_diff_table_infos(&from_master, &to_master);
-    if let Some(table) = table_filter {
-        ignored_table_infos.retain(|name, info| {
-            name == table || info.owner.as_deref().is_some_and(|owner| owner == table)
-        });
-    }
-    limitations.extend(ignored_table_infos.values().map(|table| {
-        RowLevelDiffLimitation::new(table.reason.limitation_kind(), Some(table.name.clone()))
-    }));
-    limitations.extend(
-        generated_column_limitations(&from_master, &to_master)
-            .into_iter()
-            .filter(|limitation| {
-                table_filter.is_none()
-                    || limitation
-                        .subject
-                        .as_deref()
-                        .is_some_and(|subject| table_filter.is_some_and(|table| subject == table))
-            }),
-    );
-    dedupe_limitations(&mut limitations);
-    let ignored_tables: HashSet<String> = ignored_table_infos.keys().cloned().collect();
     let candidate_table_pages = page_candidates.and_then(|candidates| {
         direct_candidate_table_pages(
-            &from_scanner,
-            &to_scanner,
-            &from_master,
-            &to_master,
-            &ignored_tables,
+            &ctx.from_scanner,
+            &ctx.to_scanner,
+            &ctx.from_master,
+            &ctx.to_master,
+            &ctx.ignored_tables,
             candidates,
         )
     });
-    let opaque_changes = diff_opaque_tables(
+    let mut opaque_changes = diff_opaque_tables(
         from_reader,
         to_reader,
-        &from_master,
-        &to_master,
-        &ignored_table_infos,
+        &ctx.from_master,
+        &ctx.to_master,
+        &ctx.ignored_table_infos,
+        None,
+        false,
     );
-    let index_btree_changes = if needs_materialized_schema {
-        Vec::new()
-    } else {
-        diff_index_btrees(
+    if !ctx.needs_materialized_schema {
+        let index_btree_changes = diff_index_btrees(
             from_reader,
             to_reader,
-            &from_master,
-            &to_master,
+            &ctx.from_master,
+            &ctx.to_master,
             table_filter,
-        )
-    };
-    limitations.extend(index_btree_changes.iter().map(|change| {
-        RowLevelDiffLimitation::new(change.reason.limitation_kind(), Some(change.name.clone()))
-    }));
-    dedupe_limitations(&mut limitations);
-    let opaque_changes = opaque_changes
-        .into_iter()
-        .chain(index_btree_changes)
-        .collect();
-    let mut all_tables: HashSet<String> = HashSet::new();
-    for entry in &from_master {
-        if is_diffable_table(entry, &ignored_tables)
-            && table_filter.is_none_or(|table| entry.name == table)
-        {
-            all_tables.insert(entry.name.clone());
-        }
+        );
+        ctx.limitations
+            .extend(index_btree_changes.iter().map(|change| {
+                RowLevelDiffLimitation::new(
+                    change.reason.limitation_kind(),
+                    Some(change.name.clone()),
+                )
+            }));
+        dedupe_limitations(&mut ctx.limitations);
+        opaque_changes.extend(index_btree_changes);
     }
-    for entry in &to_master {
-        if is_diffable_table(entry, &ignored_tables)
+    let mut all_tables: HashSet<String> = HashSet::new();
+    for entry in ctx.from_master.iter().chain(&ctx.to_master) {
+        if is_diffable_table(entry, &ctx.ignored_tables)
             && table_filter.is_none_or(|table| entry.name == table)
         {
             all_tables.insert(entry.name.clone());
@@ -2499,45 +2571,47 @@ fn row_level_diff_from_readers(
     // Compare each table
     for table_name in all_tables {
         tables_scanned += 1;
-        let from_entry = from_master
+        let from_entry = ctx
+            .from_master
             .iter()
-            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ignored_tables));
-        let to_entry = to_master
+            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ctx.ignored_tables))
+            .cloned();
+        let to_entry = ctx
+            .to_master
             .iter()
-            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ignored_tables));
+            .find(|entry| entry.name == table_name && is_diffable_table(entry, &ctx.ignored_tables))
+            .cloned();
 
         // Get columns from schema (prefer to-entry, fallback to from-entry)
         let column_infos: Vec<ColumnInfo> = to_entry
-            .or(from_entry)
+            .as_ref()
+            .or(from_entry.as_ref())
             .map(MasterEntry::parse_columns)
             .unwrap_or_default();
         let rowid_alias = rowid_alias_column(&column_infos);
         let semantic_key_columns = semantic_key_columns(
-            to_entry.or(from_entry),
+            to_entry.as_ref().or(from_entry.as_ref()),
             &column_infos,
             rowid_alias.as_deref(),
         );
         let generated_columns = generated_columns(&column_infos);
         let parsed_columns: Vec<String> = column_infos.into_iter().map(|c| c.name).collect();
-        let without_rowid = from_entry.is_some_and(is_without_rowid_table)
-            || to_entry.is_some_and(is_without_rowid_table);
-        let direct_without_rowid_layouts = (!needs_materialized_schema && without_rowid)
-            .then(|| compatible_without_rowid_layouts(from_entry, to_entry))
+        let without_rowid = from_entry.as_ref().is_some_and(is_without_rowid_table)
+            || to_entry.as_ref().is_some_and(is_without_rowid_table);
+        let direct_without_rowid_layouts = (!ctx.needs_materialized_schema && without_rowid)
+            .then(|| compatible_without_rowid_layouts(from_entry.as_ref(), to_entry.as_ref()))
             .flatten();
-        let needs_sqlite_rows =
-            needs_materialized_schema || (without_rowid && direct_without_rowid_layouts.is_none());
+        let needs_sqlite_rows = ctx.needs_materialized_schema
+            || (without_rowid && direct_without_rowid_layouts.is_none());
 
         let (columns, primary_key_columns, changes) = if needs_sqlite_rows {
-            if materialized.is_none() {
-                materialized = Some(MaterializedPair::new(from_reader, to_reader)?);
-            }
-            let pair = materialized
-                .as_ref()
-                .expect("materialized pair initialized");
+            let pair = ctx.ensure_materialized(from_reader, to_reader)?;
             let from_rows = from_entry
+                .as_ref()
                 .map(|entry| read_sqlite_table_rows(&pair.from.connection, entry, "source"))
                 .transpose()?;
             let to_rows = to_entry
+                .as_ref()
                 .map(|entry| read_sqlite_table_rows(&pair.to.connection, entry, "target"))
                 .transpose()?;
             let columns = to_rows
@@ -2554,12 +2628,11 @@ fn row_level_diff_from_readers(
                 to_rows.map(|rows| rows.rows).unwrap_or_default(),
             );
             (columns, primary_key_columns, changes)
-        } else if let (Some(from), Some(to), Some(layouts)) =
-            (from_entry, to_entry, direct_without_rowid_layouts.as_ref())
-        {
-            // Merge needs the complete logical change set, but it does not need to
-            // materialize and SELECT the complete table. The direct decoder finds
-            // changed B-tree pages and decodes only the primary-key records on them.
+        } else if let (Some(from), Some(to), Some(layouts)) = (
+            from_entry.as_ref(),
+            to_entry.as_ref(),
+            direct_without_rowid_layouts.as_ref(),
+        ) {
             let from_candidates = candidate_table_pages
                 .as_ref()
                 .and_then(|pages| pages.from.get(&table_name))
@@ -2592,10 +2665,15 @@ fn row_level_diff_from_readers(
                 page.changes,
             )
         } else {
-            let changes = match (from_entry, to_entry) {
-                (Some(from), Some(to)) => {
-                    diff_table_rows(from_reader, to_reader, &from_scanner, &to_scanner, from, to)?
-                }
+            let changes = match (from_entry.as_ref(), to_entry.as_ref()) {
+                (Some(from), Some(to)) => diff_table_rows(
+                    from_reader,
+                    to_reader,
+                    &ctx.from_scanner,
+                    &ctx.to_scanner,
+                    from,
+                    to,
+                )?,
                 (Some(from), None) => read_all_rows(from_reader, from.root_page)
                     .map_err(|e| table_read_err("from", from, e))?
                     .into_iter()
@@ -2620,7 +2698,8 @@ fn row_level_diff_from_readers(
                 semantic_key_columns,
                 primary_key_columns: if primary_key_columns.is_empty() {
                     to_entry
-                        .or(from_entry)
+                        .as_ref()
+                        .or(from_entry.as_ref())
                         .map(declared_primary_key_columns)
                         .unwrap_or_default()
                 } else {
@@ -2635,10 +2714,10 @@ fn row_level_diff_from_readers(
         from_lsn,
         to_lsn,
         analysis: RowLevelDiffAnalysis {
-            limitations,
+            limitations: ctx.limitations,
             ..RowLevelDiffAnalysis::default()
         },
-        schema_changes,
+        schema_changes: ctx.schema_changes,
         table_changes,
         opaque_changes,
         telemetry: RowLevelDiffTelemetry {
@@ -3175,10 +3254,14 @@ fn diff_opaque_tables(
     from_master: &[MasterEntry],
     to_master: &[MasterEntry],
     ignored_tables: &BTreeMap<String, IgnoredTable>,
+    table_filter: Option<&str>,
+    bounded: bool,
 ) -> Vec<OpaqueChange> {
     let mut changes = Vec::new();
-
     for (name, info) in ignored_tables {
+        if table_filter.is_some_and(|table| name != table && info.owner.as_deref() != Some(table)) {
+            continue;
+        }
         let from_entry = from_master.iter().find(|entry| entry.name == *name);
         let to_entry = to_master.iter().find(|entry| entry.name == *name);
         let change = match (from_entry, to_entry) {
@@ -3186,10 +3269,9 @@ fn diff_opaque_tables(
             (None, Some(_)) => Some(OpaqueChangeKind::Added),
             (Some(_), None) => Some(OpaqueChangeKind::Deleted),
             (Some(from), Some(to)) => {
-                opaque_table_change_kind(from_reader, to_reader, from, to, info.reason)
+                opaque_table_change_kind(from_reader, to_reader, from, to, info.reason, bounded)
             }
         };
-
         if let Some(change) = change {
             changes.push(OpaqueChange {
                 name: info.name.clone(),
@@ -3199,7 +3281,6 @@ fn diff_opaque_tables(
             });
         }
     }
-
     changes
 }
 
@@ -3244,19 +3325,30 @@ fn opaque_table_change_kind(
     from: &MasterEntry,
     to: &MasterEntry,
     reason: OpaqueChangeReason,
+    bounded: bool,
 ) -> Option<OpaqueChangeKind> {
     if from.entry_type != to.entry_type || from.table_name != to.table_name || from.sql != to.sql {
         return Some(OpaqueChangeKind::Modified);
     }
-
     if from.root_page == 0 || to.root_page == 0 {
         return None;
     }
-
-    if matches!(reason, OpaqueChangeReason::SqliteInternalTable) {
+    if !bounded && matches!(reason, OpaqueChangeReason::SqliteInternalTable) {
         return opaque_root_page_change_kind(from_reader, to_reader, from, to);
     }
-
+    if bounded {
+        let changed = (|| {
+            let from_scanner = TableScanner::new(from_reader)
+                .map_err(|e| graft::err::LogicalErr::Other(format!("{e}")))?;
+            let to_scanner = TableScanner::new(to_reader)
+                .map_err(|e| graft::err::LogicalErr::Other(format!("{e}")))?;
+            changed_table_leaf_pages(from_reader, to_reader, &from_scanner, &to_scanner, from, to)
+        })();
+        return match changed {
+            Ok(Some(pages)) => (!pages.is_empty()).then_some(OpaqueChangeKind::Modified),
+            Ok(None) | Err(_) => Some(OpaqueChangeKind::Modified),
+        };
+    }
     let changes = (|| {
         let from_scanner =
             TableScanner::new(from_reader).map_err(|e| table_read_err("from", from, e))?;
@@ -3448,12 +3540,10 @@ fn format_sql_insert(
     )
 }
 
-/// Format SQL DELETE by rowid
 fn format_sql_delete(table: &str, rowid: i64) -> String {
     format!(
-        "DELETE FROM {} WHERE rowid = {};",
-        quote_identifier(table),
-        rowid
+        "DELETE FROM {} WHERE rowid = {rowid};",
+        quote_identifier(table)
     )
 }
 
@@ -3465,7 +3555,29 @@ fn format_sql_delete_by_primary_key(table: &str, key: &[PrimaryKeyPart]) -> Stri
     )
 }
 
-/// Format SQL UPDATE using column names and rowid
+fn format_sql_update_where(
+    table: &str,
+    columns: &[String],
+    generated_columns: &BTreeMap<String, GeneratedColumnKind>,
+    skip_col: impl Fn(&str) -> bool,
+    where_clause: String,
+    row: &Record,
+) -> String {
+    let set_clause: Vec<_> = writable_column_values(columns, generated_columns, row)
+        .into_iter()
+        .filter(|(col, _)| !skip_col(col.as_str()))
+        .map(|(col, val)| format!("{} = {}", quote_identifier(col), val.to_sql()))
+        .collect();
+    if set_clause.is_empty() {
+        return String::new();
+    }
+    format!(
+        "UPDATE {} SET {} WHERE {where_clause};",
+        quote_identifier(table),
+        set_clause.join(", ")
+    )
+}
+
 fn format_sql_update(
     table: &str,
     columns: &[String],
@@ -3474,20 +3586,13 @@ fn format_sql_update(
     rowid: i64,
     row: &Record,
 ) -> String {
-    let set_clause: Vec<_> = writable_column_values(columns, generated_columns, row)
-        .into_iter()
-        .filter(|(col, _)| rowid_alias != Some(col.as_str()))
-        .map(|(col, val)| format!("{} = {}", quote_identifier(col), val.to_sql()))
-        .collect();
-    if set_clause.is_empty() {
-        return String::new();
-    }
-
-    format!(
-        "UPDATE {} SET {} WHERE rowid = {};",
-        quote_identifier(table),
-        set_clause.join(", "),
-        rowid
+    format_sql_update_where(
+        table,
+        columns,
+        generated_columns,
+        |col| rowid_alias == Some(col),
+        format!("rowid = {rowid}"),
+        row,
     )
 }
 
@@ -3499,19 +3604,13 @@ fn format_sql_update_by_primary_key(
     row: &Record,
 ) -> String {
     let key_columns: HashSet<&str> = key.iter().map(|part| part.column.as_str()).collect();
-    let set_clause: Vec<_> = writable_column_values(columns, generated_columns, row)
-        .into_iter()
-        .filter(|(column, _)| !key_columns.contains(column.as_str()))
-        .map(|(column, value)| format!("{} = {}", quote_identifier(column), value.to_sql()))
-        .collect();
-    if set_clause.is_empty() {
-        return String::new();
-    }
-    format!(
-        "UPDATE {} SET {} WHERE {};",
-        quote_identifier(table),
-        set_clause.join(", "),
-        primary_key_predicate(key)
+    format_sql_update_where(
+        table,
+        columns,
+        generated_columns,
+        |col| key_columns.contains(col),
+        primary_key_predicate(key),
+        row,
     )
 }
 

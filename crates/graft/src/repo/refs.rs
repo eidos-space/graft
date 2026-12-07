@@ -52,17 +52,19 @@ impl Repository {
         Ok(branches)
     }
 
+    fn resolve_target_or_head(&self, target: Option<&str>) -> Result<String> {
+        match target {
+            Some(target) => self.resolve_revision(target),
+            None => self.head_target()?.ok_or(RepoErr::UnbornHead),
+        }
+    }
+
     pub fn branch_create(&self, name: &str, start_point: Option<&str>) -> Result<BranchInfo> {
         validate_ref_name(name)?;
         if self.branch_exists(name) {
             return Err(RepoErr::BranchExists(name.to_string()));
         }
-
-        let target = match start_point {
-            Some(target) => self.resolve_revision(target)?,
-            None => self.head_target()?.ok_or(RepoErr::UnbornHead)?,
-        };
-
+        let target = self.resolve_target_or_head(start_point)?;
         self.write_branch_ref(name, &target, "branch: create")?;
         Ok(BranchInfo {
             name: name.to_string(),
@@ -280,25 +282,45 @@ impl Repository {
             .collect()
     }
 
-    pub fn tag_create(&self, name: &str, target: Option<&str>) -> Result<TagInfo> {
+    fn tag_create_inner(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        message: Option<String>,
+    ) -> Result<TagInfo> {
         validate_ref_name(name)?;
         if self.tag_exists(name) {
             return Err(RepoErr::TagExists(name.to_string()));
         }
-
-        let target = match target {
-            Some(target) => self.resolve_revision(target)?,
-            None => self.head_target()?.ok_or(RepoErr::UnbornHead)?,
+        let target = self.resolve_target_or_head(target)?;
+        let (object, annotated, log_msg) = if let Some(ref msg) = message {
+            let user = self.user_identity.clone().unwrap_or(self.config()?.user);
+            let tag_object = object::TagObject {
+                object: object::ObjectId::from_str(&target)?,
+                object_type: object::ObjectKind::Commit,
+                name: name.to_string(),
+                tagger: object::Signature::new(user.name, user.email, now_ms(), "+0000"),
+                message: msg.clone(),
+            };
+            let id = self
+                .object_store()
+                .write(&object::Object::Tag(tag_object))?;
+            (id.to_string(), true, "tag: create annotated")
+        } else {
+            (target.clone(), false, "tag: create")
         };
-
-        self.write_tag_ref(name, &target, "tag: create")?;
+        self.write_tag_ref(name, &object, log_msg)?;
         Ok(TagInfo {
             name: name.to_string(),
-            object: target.clone(),
+            object,
             target,
-            annotated: false,
-            message: None,
+            annotated,
+            message,
         })
+    }
+
+    pub fn tag_create(&self, name: &str, target: Option<&str>) -> Result<TagInfo> {
+        self.tag_create_inner(name, target, None)
     }
 
     pub fn tag_create_annotated(
@@ -307,40 +329,7 @@ impl Repository {
         target: Option<&str>,
         message: impl Into<String>,
     ) -> Result<TagInfo> {
-        validate_ref_name(name)?;
-        if self.tag_exists(name) {
-            return Err(RepoErr::TagExists(name.to_string()));
-        }
-
-        let target = match target {
-            Some(target) => self.resolve_revision(target)?,
-            None => self.head_target()?.ok_or(RepoErr::UnbornHead)?,
-        };
-        let target_id = object::ObjectId::from_str(&target)?;
-        let message = message.into();
-        let tag_object = object::TagObject {
-            object: target_id,
-            object_type: object::ObjectKind::Commit,
-            name: name.to_string(),
-            tagger: {
-                let user = self.user_identity.clone().unwrap_or(self.config()?.user);
-                object::Signature::new(user.name, user.email, now_ms(), "+0000")
-            },
-            message: message.clone(),
-        };
-        let object = self
-            .object_store()
-            .write(&object::Object::Tag(tag_object))?;
-        let object = object.to_string();
-
-        self.write_tag_ref(name, &object, "tag: create annotated")?;
-        Ok(TagInfo {
-            name: name.to_string(),
-            object,
-            target,
-            annotated: true,
-            message: Some(message),
-        })
+        self.tag_create_inner(name, target, Some(message.into()))
     }
 
     pub fn tag_delete(&self, name: &str) -> Result<TagInfo> {
@@ -796,19 +785,15 @@ impl Repository {
 
     pub(super) fn head_files(&self) -> Result<BTreeMap<String, CommitFileState>> {
         Ok(self
-            .head_target()?
-            .map(|commit| self.read_commit(&commit))
-            .transpose()?
-            .map(|commit| commit.files)
+            .head_tree_state_arc()?
+            .map(|cached| cached.0.clone())
             .unwrap_or_default())
     }
 
     pub(super) fn head_artifacts(&self) -> Result<BTreeMap<String, CommitArtifactState>> {
         Ok(self
-            .head_target()?
-            .map(|commit| self.read_commit(&commit))
-            .transpose()?
-            .map(|commit| commit.artifacts)
+            .head_tree_state_arc()?
+            .map(|cached| cached.1.clone())
             .unwrap_or_default())
     }
 
@@ -1304,32 +1289,14 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) fn append_head_reflog(
+    fn append_reflog_file(
         &self,
+        path: PathBuf,
         old: Option<&str>,
         new: Option<&str>,
         message: &str,
     ) -> Result<()> {
         let actor = self.reflog_actor()?;
-        fs::create_dir_all(self.graft_dir.join(DIR_LOGS_HEAD))?;
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.graft_dir.join(DIR_LOGS_HEAD).join("HEAD"))?
-            .write_all(reflog_line(old, new, &actor, message).as_bytes())?;
-        Ok(())
-    }
-
-    pub(super) fn append_ref_reflog(
-        &self,
-        reference: &str,
-        old: Option<&str>,
-        new: Option<&str>,
-        message: &str,
-    ) -> Result<()> {
-        let actor = self.reflog_actor()?;
-        validate_full_ref(reference)?;
-        let path = self.graft_dir.join(DIR_LOGS_REFS).join(reference);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1339,6 +1306,36 @@ impl Repository {
             .open(path)?
             .write_all(reflog_line(old, new, &actor, message).as_bytes())?;
         Ok(())
+    }
+
+    pub(super) fn append_head_reflog(
+        &self,
+        old: Option<&str>,
+        new: Option<&str>,
+        message: &str,
+    ) -> Result<()> {
+        self.append_reflog_file(
+            self.graft_dir.join(DIR_LOGS_HEAD).join("HEAD"),
+            old,
+            new,
+            message,
+        )
+    }
+
+    pub(super) fn append_ref_reflog(
+        &self,
+        reference: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        message: &str,
+    ) -> Result<()> {
+        validate_full_ref(reference)?;
+        self.append_reflog_file(
+            self.graft_dir.join(DIR_LOGS_REFS).join(reference),
+            old,
+            new,
+            message,
+        )
     }
 
     fn reflog_actor(&self) -> Result<String> {

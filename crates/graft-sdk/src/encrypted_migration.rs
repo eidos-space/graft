@@ -12,8 +12,9 @@ use e2ee::{
 use graft::{
     remote::Remote,
     repo::{
-        MigrationPublicationBudget, MigrationSourcePlan, MigrationTargetPlan,
-        MigrationVerificationBudget,
+        BranchConfig, MigrationDependencyVerification, MigrationPublicationBudget,
+        MigrationSourcePlan, MigrationTargetPlan, MigrationVerificationBudget, RepoErr, Repository,
+        RepositoryMutationGuard,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -32,8 +33,19 @@ pub struct MigrationJournalPaths {
     pub progress: PathBuf,
 }
 
-/// All journals must already be durably prepared offline. This operation never
-/// generates a root, changes source selection or manufactures missing journals.
+impl MigrationJournalPaths {
+    fn all(&self) -> [&Path; 5] {
+        [
+            &self.source,
+            &self.target,
+            &self.enrollment,
+            &self.initialization,
+            &self.progress,
+        ]
+    }
+}
+
+/// All journals must already be durably prepared offline.
 pub struct MigrationCoordinatorOptions {
     pub remote_name: String,
     pub config: RemoteConfig,
@@ -50,32 +62,20 @@ pub enum MigrationPublicationState {
         confirmed: u32,
         total: u32,
     },
-    /// All selected refs and HEAD were confirmed. Independent recovery and an
-    /// explicit host write fence/device cutover remain required.
+    /// All selected refs and HEAD were confirmed; independent recovery and cutover remain required.
     ReadyForIndependentVerification,
     /// The trusted host durably switched its configured target while fenced.
-    /// This does not claim that offline devices stopped writing or were revoked.
     HostCutoverConfirmed,
 }
 
-/// An actual host writer-fence capability, held continuously from independent
-/// recovery through durable configuration cutover. Implementations must exclude
-/// every supported source/ref writer, including other processes. A prompt,
-/// boolean, standalone advisory marker or a JavaScript assertion is not a fence.
+/// Host writer-fence capability held continuously from independent recovery through cutover.
 pub trait MigrationWriteFence {
     fn check_held(&self) -> e2ee::Result<()>;
-
-    /// Bind the capability to this canonical source; a guard for an unrelated
-    /// repository must never authorize its cutover.
-    fn covers_repository(&self, repository: &graft::repo::Repository) -> bool;
-
-    /// Atomically persist the host target switch. Retrying the same intent ID
-    /// must succeed idempotently, including after process death before the
-    /// coordinator records its success. Never rewrite the retained source refs.
+    fn covers_repository(&self, repository: &Repository) -> bool;
     fn commit_cutover(&mut self, intent: MigrationCutoverIntent<'_>) -> e2ee::Result<()>;
 }
 
-/// Private host configuration input. This is deliberately not serializable.
+/// Private host configuration input; deliberately not serializable.
 pub struct MigrationCutoverIntent<'a> {
     pub id: [u8; 32],
     pub remote_name: &'a str,
@@ -84,12 +84,9 @@ pub struct MigrationCutoverIntent<'a> {
 }
 
 /// Canonical local repository fence for supported Graft metadata commands.
-/// This capability is thread-bound and unavailable to Node/plugin RPC. It does
-/// not lock arbitrary external file/`SQLite` writers or other devices; cutover
-/// preserves the physical worktree and switches only remote/upstream config.
 pub struct RepositoryMigrationFence {
-    repository: graft::repo::Repository,
-    guard: graft::repo::RepositoryMutationGuard,
+    repository: Repository,
+    guard: RepositoryMutationGuard,
     intent: Option<[u8; 32]>,
 }
 
@@ -99,7 +96,7 @@ impl RepositoryMigrationFence {
             let repository = service
                 .repository()
                 .map_err(crate::repository_command_error)?;
-            let guard = repository.mutation_guard().map_err(crate::repo_error)?;
+            let guard = repository.mutation_guard().map_err(repo_err)?;
             Ok(Self { repository, guard, intent: None })
         })
     }
@@ -109,14 +106,12 @@ impl MigrationWriteFence for RepositoryMigrationFence {
     fn check_held(&self) -> e2ee::Result<()> {
         self.guard.check_held().map_err(fence_error)
     }
-
-    fn covers_repository(&self, repository: &graft::repo::Repository) -> bool {
+    fn covers_repository(&self, repository: &Repository) -> bool {
         self.repository.graft_dir() == repository.graft_dir()
     }
-
     fn commit_cutover(&mut self, intent: MigrationCutoverIntent<'_>) -> e2ee::Result<()> {
         self.check_held()?;
-        if self.intent.is_some_and(|previous| previous != intent.id) {
+        if self.intent.is_some_and(|prev| prev != intent.id) {
             return Err(EncryptionError::StaleObservation);
         }
         self.intent = Some(intent.id);
@@ -128,30 +123,27 @@ impl MigrationWriteFence for RepositoryMigrationFence {
             if let Some(branch) = target.source_ref.strip_prefix("refs/heads/") {
                 config.branches.insert(
                     branch.to_owned(),
-                    graft::repo::BranchConfig {
+                    BranchConfig {
                         remote: Some(intent.remote_name.to_owned()),
                         merge: Some(target.target_ref.clone()),
                     },
                 );
             }
         }
-        // One atomic, fsynced configuration replacement includes every mapped
-        // local upstream. Replaying the same exact mapping is idempotent.
         self.repository.write_config(&config).map_err(fence_error)?;
         self.check_held()
     }
 }
 
-fn fence_error(error: graft::repo::RepoErr) -> EncryptionError {
+fn fence_error(error: RepoErr) -> EncryptionError {
     match error {
-        graft::repo::RepoErr::MutationBusy => EncryptionError::SessionBusy,
-        graft::repo::RepoErr::Io(error) => EncryptionError::CheckpointUnavailable(error.kind()),
+        RepoErr::MutationBusy => EncryptionError::SessionBusy,
+        RepoErr::Io(error) => EncryptionError::CheckpointUnavailable(error.kind()),
         _ => EncryptionError::StaleObservation,
     }
 }
 
-/// Fresh private directories for a recovery attempt. A failed attempt consumes
-/// these directories; retry with new empty directories, never source caches.
+/// Fresh private directories for a recovery attempt; retry with new empty directories.
 pub struct MigrationVerificationOptions {
     pub worktree: PathBuf,
     pub checkpoint: PathBuf,
@@ -159,13 +151,12 @@ pub struct MigrationVerificationOptions {
     pub bearer_token: String,
 }
 
-/// Evidence retained only in this process, bound to one exact migration intent.
-/// It is not serializable and does not establish a host write fence.
+/// Process-local evidence bound to one exact migration intent; not serializable.
 pub struct IndependentMigrationVerification {
     intent: [u8; 32],
     pub references: usize,
     pub repository_objects: usize,
-    pub dependencies: graft::repo::MigrationDependencyVerification,
+    pub dependencies: MigrationDependencyVerification,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,10 +189,35 @@ impl RetainedIntent {
             max_pack_bytes: self.max_pack_bytes,
         }
     }
+    fn digests(&self) -> [[u8; 32]; 4] {
+        [
+            self.source_digest,
+            self.target_digest,
+            self.enrollment_digest,
+            self.config_digest,
+        ]
+    }
+    fn build_remote(&self, credentials: &RemoteCredentials) -> Result<Arc<Remote>> {
+        self.config
+            .clone()
+            .build_with_credentials(&self.remote_name, credentials)
+            .map(Arc::new)
+            .map_err(repo_err)
+    }
+    fn http_client(
+        &self,
+        credentials: RemoteCredentials,
+        secret: SecretSession,
+    ) -> Result<e2ee::EncryptedHttpClient> {
+        let RemoteConfig::EncryptedHttp { url, .. } = &self.config else {
+            return Err(invalid());
+        };
+        e2ee::EncryptedHttpClient::new(url, self.remote_name.clone(), credentials, secret)
+            .map_err(http_error)
+    }
 }
 
-/// Opaque trusted-host coordinator. Its lease serializes processes sharing this
-/// progress journal; it does not claim to pause application or offline writers.
+/// Opaque trusted-host coordinator; its lease serializes processes sharing this progress journal.
 pub struct EncryptedMigrationCoordinator {
     source: Arc<RepositorySession>,
     secret: SecretSession,
@@ -216,8 +232,6 @@ pub struct EncryptedMigrationCoordinator {
 
 struct LeasedInitialization {
     inner: Arc<e2ee::MigrationInitializationJournal>,
-    // Retain exclusion inside admitted native publication tasks, even when the
-    // caller drops its future and coordinator while native work is draining.
     lease: Arc<MigrationProgressLease>,
 }
 
@@ -237,6 +251,16 @@ impl InitializationJournal for LeasedInitialization {
     }
 }
 
+struct LoadedJournals {
+    initial: Arc<FileInitializationJournal>,
+    initial_record: InitializationRecord,
+    source_plan: MigrationSourcePlan,
+    target_plan: MigrationTargetPlan,
+    canonical_paths: Vec<PathBuf>,
+    digests: [[u8; 32]; 4],
+    total_steps: u32,
+}
+
 fn encrypted(error: EncryptionError) -> SdkError {
     SdkError::new(
         crate::encryption_error_code(&error),
@@ -246,40 +270,118 @@ fn encrypted(error: EncryptionError) -> SdkError {
 fn invalid() -> SdkError {
     encrypted(EncryptionError::StaleObservation)
 }
+fn io_err(error: std::io::Error) -> SdkError {
+    encrypted(EncryptionError::CheckpointUnavailable(error.kind()))
+}
+fn repo_err<E: Into<RepoErr>>(error: E) -> SdkError {
+    crate::repo_error(error.into())
+}
+fn http_error(error: e2ee::EncryptedHttpError) -> SdkError {
+    SdkError::new(
+        crate::encrypted_http_error_code(&error),
+        "migration encrypted transport failed",
+    )
+}
 fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
+fn canonicalize(path: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(io_err)
+}
 
-fn validate_paths(source: &RepositorySession, paths: &MigrationJournalPaths) -> Result<()> {
-    let directories = [
-        &paths.source,
-        &paths.target,
-        &paths.enrollment,
-        &paths.initialization,
-        &paths.progress,
-    ];
-    let canonical: Vec<PathBuf> = directories
-        .iter()
-        .map(|path| {
-            if !path.is_absolute() {
-                return Err(invalid());
-            }
-            std::fs::canonicalize(path)
-                .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))
-        })
-        .collect::<Result<_>>()?;
-    source
-        .validate_encrypted_host_directories(&canonical)
-        .map_err(encrypted)?;
-    for (index, path) in canonical.iter().enumerate() {
-        if canonical[..index]
+fn ensure_disjoint(paths: &[PathBuf], others: &[PathBuf]) -> Result<()> {
+    for (i, a) in paths.iter().enumerate() {
+        if paths[..i]
             .iter()
-            .any(|other| path.starts_with(other) || other.starts_with(path))
+            .chain(others)
+            .any(|b| a.starts_with(b) || b.starts_with(a))
         {
             return Err(encrypted(EncryptionError::InvalidSessionBinding));
         }
     }
     Ok(())
+}
+
+fn load_journals(
+    source: &RepositorySession,
+    secret: &SecretSession,
+    paths: &MigrationJournalPaths,
+    require_prepared: bool,
+) -> Result<LoadedJournals> {
+    let canonical_paths: Vec<PathBuf> = paths
+        .all()
+        .into_iter()
+        .map(|p| {
+            if p.is_absolute() {
+                canonicalize(p)
+            } else {
+                Err(invalid())
+            }
+        })
+        .collect::<Result<_>>()?;
+    source
+        .validate_encrypted_host_directories(&canonical_paths)
+        .map_err(encrypted)?;
+    ensure_disjoint(&canonical_paths, &[])?;
+    let binding = secret.binding();
+    let initial = Arc::new(
+        FileInitializationJournal::open(&paths.initialization, binding).map_err(encrypted)?,
+    );
+    let initial_record = initial.load(binding).map_err(encrypted)?;
+    if require_prepared
+        && (initial_record.stage != InitializationStage::Prepared
+            || initial_record.intent.is_some())
+    {
+        return Err(invalid());
+    }
+    let source_plan = source.restore_migration_source_journal(&paths.source, binding)?;
+    let target_plan = source.restore_migration_enrollment_journal(
+        &paths.enrollment,
+        &paths.target,
+        secret,
+        initial.as_ref(),
+    )?;
+    let enrollment = FileMigrationEnrollmentJournal::open(&paths.enrollment, binding)
+        .and_then(|j| j.load(binding))
+        .map_err(encrypted)?;
+    let total_steps = u32::try_from(target_plan.references().len())
+        .ok()
+        .and_then(|c| c.checked_add(4))
+        .ok_or_else(invalid)?;
+    let digests = [
+        digest(&source_plan.encode_private().map_err(repo_err)?),
+        digest(&target_plan.encode_private().map_err(repo_err)?),
+        digest(&enrollment),
+        digest(initial_record.config.as_bytes()),
+    ];
+    Ok(LoadedJournals {
+        initial,
+        initial_record,
+        source_plan,
+        target_plan,
+        canonical_paths,
+        digests,
+        total_steps,
+    })
+}
+
+fn build_validated_remote(
+    source: &RepositorySession,
+    intent: &RetainedIntent,
+    credentials: &RemoteCredentials,
+    loaded: &LoadedJournals,
+) -> Result<Arc<Remote>> {
+    let remote = intent.build_remote(credentials)?;
+    remote.require_encrypted_ref_journals().map_err(repo_err)?;
+    remote
+        .authenticate_encrypted_recovery_config(&loaded.initial_record.config)
+        .map_err(repo_err)?;
+    let staging = remote.encrypted_staging_directory().ok_or_else(invalid)?;
+    source
+        .validate_encrypted_host_directories(&[staging.to_owned()])
+        .map_err(encrypted)?;
+    ensure_disjoint(&[canonicalize(staging)?], &loaded.canonical_paths)?;
+    Ok(remote)
 }
 
 impl EncryptedMigrationCoordinator {
@@ -289,75 +391,45 @@ impl EncryptedMigrationCoordinator {
         credentials: RemoteCredentials,
         options: MigrationCoordinatorOptions,
     ) -> Result<Self> {
-        validate_paths(&source, &options.journals)?;
-        let initial =
-            FileInitializationJournal::open(&options.journals.initialization, secret.binding())
-                .map_err(encrypted)?;
-        let initial_record = initial.load(secret.binding()).map_err(encrypted)?;
-        if initial_record.stage != InitializationStage::Prepared || initial_record.intent.is_some()
-        {
-            return Err(invalid());
-        }
-        let source_plan =
-            source.restore_migration_source_journal(&options.journals.source, secret.binding())?;
-        let target_plan = source.restore_migration_enrollment_journal(
-            &options.journals.enrollment,
-            &options.journals.target,
-            &secret,
-            &initial,
-        )?;
-        let enrollment =
-            FileMigrationEnrollmentJournal::open(&options.journals.enrollment, secret.binding())
-                .map_err(encrypted)?
-                .load(secret.binding())
-                .map_err(encrypted)?;
+        let loaded = load_journals(&source, &secret, &options.journals, true)?;
+        let [
+            source_digest,
+            target_digest,
+            enrollment_digest,
+            config_digest,
+        ] = loaded.digests;
+        let b = options.budget;
         let intent = RetainedIntent {
             version: 1,
             remote_name: options.remote_name,
             config: options.config,
             journals: options.journals,
-            source_digest: digest(&source_plan.encode_private().map_err(crate::repo_error)?),
-            target_digest: digest(&target_plan.encode_private().map_err(crate::repo_error)?),
-            enrollment_digest: digest(&enrollment),
-            config_digest: digest(initial_record.config.as_bytes()),
-            max_payload_bytes: options.budget.verification.max_payload_bytes,
-            max_storage_commits: options.budget.verification.max_storage_commits,
-            max_storage_pages: options.budget.verification.max_storage_pages,
-            max_storage_batch_pages: options.budget.max_storage_batch_pages,
-            max_pack_bytes: options.budget.max_pack_bytes,
+            source_digest,
+            target_digest,
+            enrollment_digest,
+            config_digest,
+            max_payload_bytes: b.verification.max_payload_bytes,
+            max_storage_commits: b.verification.max_storage_commits,
+            max_storage_pages: b.verification.max_storage_pages,
+            max_storage_batch_pages: b.max_storage_batch_pages,
+            max_pack_bytes: b.max_pack_bytes,
         };
         validate_intent(&intent, &secret)?;
-        // Validate bound transport and durable ref support before allocating progress.
-        let remote = intent
-            .config
-            .clone()
-            .build_with_credentials(&intent.remote_name, &credentials)
-            .map_err(|error| crate::repo_error(error.into()))?;
-        remote
-            .require_encrypted_ref_journals()
-            .map_err(|error| crate::repo_error(error.into()))?;
-        validate_transport(&source, &intent, &remote, &initial_record.config)?;
+        build_validated_remote(&source, &intent, &credentials, &loaded)?;
         let bytes = serde_json::to_vec(&intent).map_err(|_| invalid())?;
-        let total = u32::try_from(target_plan.references().len())
-            .ok()
-            .and_then(|count| count.checked_add(4))
-            .ok_or_else(invalid)?;
-        let lease = Arc::new(
-            FileMigrationProgressJournal::create(
-                &intent.journals.progress,
-                secret.binding(),
-                &bytes,
-                total,
-            )
-            .map_err(encrypted)?
-            .acquire(secret.binding())
-            .map_err(encrypted)?,
-        );
-        Self::restore(source, secret, credentials, lease)
+        let binding = secret.binding();
+        let lease = FileMigrationProgressJournal::create(
+            &intent.journals.progress,
+            binding,
+            &bytes,
+            loaded.total_steps,
+        )
+        .and_then(|j| j.acquire(binding))
+        .map_err(encrypted)?;
+        Self::restore(source, secret, credentials, Arc::new(lease))
     }
 
     /// Resume uses only the retained endpoint, mapping, journals and budgets.
-    /// Current HEAD, caller defaults and different credentials cannot replan it.
     pub fn resume(
         source: Arc<RepositorySession>,
         secret: SecretSession,
@@ -367,13 +439,11 @@ impl EncryptedMigrationCoordinator {
         source
             .validate_encrypted_host_directories(&[progress_directory.to_owned()])
             .map_err(encrypted)?;
-        let lease = Arc::new(
-            FileMigrationProgressJournal::open(progress_directory, secret.binding())
-                .map_err(encrypted)?
-                .acquire(secret.binding())
-                .map_err(encrypted)?,
-        );
-        Self::restore(source, secret, credentials, lease)
+        let binding = secret.binding();
+        let lease = FileMigrationProgressJournal::open(progress_directory, binding)
+            .and_then(|j| j.acquire(binding))
+            .map_err(encrypted)?;
+        Self::restore(source, secret, credentials, Arc::new(lease))
     }
 
     fn restore(
@@ -389,124 +459,76 @@ impl EncryptedMigrationCoordinator {
             return Err(invalid());
         }
         validate_intent(&intent, &secret)?;
-        validate_paths(&source, &intent.journals)?;
-        let initial = Arc::new(
-            FileInitializationJournal::open(&intent.journals.initialization, secret.binding())
-                .map_err(encrypted)?,
-        );
-        let initial_record = initial.load(secret.binding()).map_err(encrypted)?;
-        let source_plan =
-            source.restore_migration_source_journal(&intent.journals.source, secret.binding())?;
-        let target_plan = source.restore_migration_enrollment_journal(
-            &intent.journals.enrollment,
-            &intent.journals.target,
-            &secret,
-            initial.as_ref(),
-        )?;
-        let enrollment =
-            FileMigrationEnrollmentJournal::open(&intent.journals.enrollment, secret.binding())
-                .map_err(encrypted)?
-                .load(secret.binding())
-                .map_err(encrypted)?;
-        if digest(&source_plan.encode_private().map_err(crate::repo_error)?) != intent.source_digest
-            || digest(&target_plan.encode_private().map_err(crate::repo_error)?)
-                != intent.target_digest
-            || digest(&enrollment) != intent.enrollment_digest
-            || digest(initial_record.config.as_bytes()) != intent.config_digest
-            || u32::try_from(target_plan.references().len())
-                .ok()
-                .and_then(|count| count.checked_add(4))
-                != Some(record.total_steps())
-        {
+        let loaded = load_journals(&source, &secret, &intent.journals, false)?;
+        if loaded.digests != intent.digests() || loaded.total_steps != record.total_steps() {
             return Err(invalid());
         }
-        let remote = Arc::new(
-            intent
-                .config
-                .clone()
-                .build_with_credentials(&intent.remote_name, &credentials)
-                .map_err(|error| crate::repo_error(error.into()))?,
-        );
-        remote
-            .require_encrypted_ref_journals()
-            .map_err(|error| crate::repo_error(error.into()))?;
-        validate_transport(&source, &intent, &remote, &initial_record.config)?;
-        let RemoteConfig::EncryptedHttp { url, .. } = &intent.config else {
-            return Err(invalid());
-        };
-        let client = e2ee::EncryptedHttpClient::new(
-            url,
-            intent.remote_name.clone(),
-            credentials,
-            secret.clone(),
-        )
-        .map_err(http_error)?;
+        let remote = build_validated_remote(&source, &intent, &credentials, &loaded)?;
+        let client = intent.http_client(credentials, secret.clone())?;
         let inner = source.migration_initialization_journal(
             &intent.journals.enrollment,
             &intent.journals.target,
             secret.clone(),
-            initial,
+            loaded.initial,
         )?;
-        let initialization = Arc::new(LeasedInitialization { inner, lease: lease.clone() });
         Ok(Self {
             source,
             secret,
-            lease,
+            lease: lease.clone(),
             intent,
-            source_plan,
-            target_plan,
+            source_plan: loaded.source_plan,
+            target_plan: loaded.target_plan,
             remote,
             client,
-            initialization,
+            initialization: Arc::new(LeasedInitialization { inner, lease }),
         })
+    }
+
+    fn validate_source(&self) -> Result<()> {
+        self.source
+            .validate_migration_source_plan(&self.source_plan)
+    }
+    fn verify_target_refs(&self, remote: &Remote) -> Result<()> {
+        Repository::verify_migration_target_references(&self.target_plan, remote).map_err(repo_err)
     }
 
     pub fn state(&self) -> Result<MigrationPublicationState> {
         let record = self.lease.snapshot().map_err(encrypted)?;
-        let refs = record.total_steps() - 4;
+        let total = record.total_steps();
         Ok(match record.completed_steps() {
             0 => MigrationPublicationState::Prepared,
             1 => MigrationPublicationState::ConfigConfirmed,
             2 => MigrationPublicationState::DependenciesConfirmed,
-            completed if completed == record.total_steps() => {
-                MigrationPublicationState::HostCutoverConfirmed
-            }
-            completed if completed == record.total_steps() - 1 => {
-                MigrationPublicationState::ReadyForIndependentVerification
-            }
-            completed => {
-                MigrationPublicationState::PublishingRefs { confirmed: completed - 2, total: refs }
-            }
+            c if c == total => MigrationPublicationState::HostCutoverConfirmed,
+            c if c == total - 1 => MigrationPublicationState::ReadyForIndependentVerification,
+            c => MigrationPublicationState::PublishingRefs { confirmed: c - 2, total: total - 4 },
         })
     }
 
-    /// Execute one fixed phase. Publication states are hints for safe replay,
-    /// never a claim of independent restoration, a write fence or device cutover.
+    /// Execute one fixed phase; publication states never establish recovery or a write fence.
     pub fn publish_next(&mut self) -> Result<MigrationPublicationState> {
         let operation = self.secret.begin_operation().map_err(encrypted)?;
-        self.source
-            .validate_migration_source_plan(&self.source_plan)?;
+        self.validate_source()?;
         self.source
             .validate_migration_target_plan(&self.target_plan)?;
         let record = self.lease.snapshot().map_err(encrypted)?;
-        let completed = record.completed_steps();
-        if completed >= record.total_steps() - 1 {
+        let (completed, total) = (record.completed_steps(), record.total_steps());
+        if completed >= total - 1 {
             return self.state();
         }
         if completed == 0 {
-            let outcome = run_http(
+            match run_http(
                 self.client
                     .publish_initial_config(self.initialization.clone()),
-            )?;
-            match outcome {
+            )? {
                 InitialConfigPublicationOutcome::Confirmed => {}
+                InitialConfigPublicationOutcome::Conflict => return Err(invalid()),
                 InitialConfigPublicationOutcome::Unconfirmed => {
                     return Err(SdkError::new(
                         SdkErrorCode::RemotePublicationUnconfirmed,
                         "migration configuration publication unconfirmed",
                     ));
                 }
-                InitialConfigPublicationOutcome::Conflict => return Err(invalid()),
                 InitialConfigPublicationOutcome::OutcomeUnknown { .. } => {
                     return Err(SdkError::new(
                         SdkErrorCode::RemotePublicationOutcomeUnknown,
@@ -516,46 +538,46 @@ impl EncryptedMigrationCoordinator {
             }
         } else {
             run_http(self.client.verify())?;
+            let remote = self.remote.clone();
             if completed == 1 {
                 self.source.publish_migration_dependencies(
                     &self.source_plan,
-                    self.remote.clone(),
+                    remote,
                     self.intent.budget(),
                 )?;
-            } else if completed < record.total_steps() - 2 {
-                let target = self
+            } else if completed < total - 2 {
+                let target_ref = &self
                     .target_plan
                     .references()
                     .values()
                     .nth((completed - 2) as usize)
-                    .ok_or_else(invalid)?;
-                if target.target_ref.starts_with("refs/heads/") {
+                    .ok_or_else(invalid)?
+                    .target_ref;
+                if target_ref.starts_with("refs/heads/") {
                     self.source.publish_migration_target_branch(
                         &self.target_plan,
-                        self.remote.clone(),
-                        &target.target_ref,
+                        remote,
+                        target_ref,
                     )?;
                 } else {
                     self.source.publish_migration_target_tag(
                         &self.target_plan,
-                        self.remote.clone(),
-                        &target.target_ref,
+                        remote,
+                        target_ref,
                     )?;
                 }
             } else {
                 self.source
-                    .publish_migration_target_head(&self.target_plan, self.remote.clone())?;
+                    .publish_migration_target_head(&self.target_plan, remote)?;
             }
         }
         operation.check_active().map_err(encrypted)?;
-        self.source
-            .validate_migration_source_plan(&self.source_plan)?;
+        self.validate_source()?;
         self.lease.confirm_step(completed).map_err(encrypted)?;
         self.state()
     }
 
-    /// Recover all selected history using a fresh password unlock, checkpoint,
-    /// object repository and `SQLite` runtime. No source cache supplies content.
+    /// Recover all selected history using a fresh unlock, checkpoint, repository and runtime.
     pub fn verify_independently(
         &mut self,
         password: zeroize::Zeroizing<Vec<u8>>,
@@ -568,130 +590,86 @@ impl EncryptedMigrationCoordinator {
         ) {
             return Err(invalid());
         }
-        let operation = self.secret.begin_operation().map_err(encrypted)?;
-        self.source
-            .validate_migration_source_plan(&self.source_plan)?;
-        // Confirm the source closure fits every retained limit before networking.
+        let op = self.secret.begin_operation().map_err(encrypted)?;
+        self.validate_source()?;
         self.source.verify_migration_source_dependencies(
             &self.source_plan,
             self.intent.budget().verification,
         )?;
-        let paths = [
+        let binding = self.secret.binding();
+        let dirs = [
             &options.worktree,
             &options.checkpoint,
             &options.transfer.private_directory,
         ];
-        let canonical: Vec<PathBuf> = paths
-            .iter()
-            .map(|path| {
-                e2ee::FileRefMutationJournalProvider::validate_directory(
-                    path,
-                    self.secret.binding(),
-                )
-                .map_err(encrypted)?;
-                std::fs::canonicalize(path).map_err(|error| {
-                    encrypted(EncryptionError::CheckpointUnavailable(error.kind()))
-                })
+        let canonical: Vec<PathBuf> = dirs
+            .into_iter()
+            .map(|p| {
+                e2ee::FileRefMutationJournalProvider::validate_directory(p, binding)
+                    .map_err(encrypted)?;
+                canonicalize(p)
             })
             .collect::<Result<_>>()?;
         self.source
             .validate_encrypted_host_directories(&canonical)
             .map_err(encrypted)?;
-        let retained = [
-            &self.intent.journals.source,
-            &self.intent.journals.target,
-            &self.intent.journals.enrollment,
-            &self.intent.journals.initialization,
-            &self.intent.journals.progress,
-        ]
-        .iter()
-        .map(|path| {
-            std::fs::canonicalize(path)
-                .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))
-        })
-        .collect::<Result<Vec<_>>>()?;
-        for (index, path) in canonical.iter().enumerate() {
-            if canonical[..index]
-                .iter()
-                .chain(retained.iter())
-                .any(|other| path.starts_with(other) || other.starts_with(path))
-            {
-                return Err(encrypted(EncryptionError::InvalidSessionBinding));
-            }
-            if std::fs::read_dir(path)
-                .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))?
-                .next()
-                .is_some()
-            {
+        let retained: Vec<PathBuf> = self
+            .intent
+            .journals
+            .all()
+            .into_iter()
+            .map(canonicalize)
+            .collect::<Result<_>>()?;
+        ensure_disjoint(&canonical, &retained)?;
+        for path in &canonical {
+            if std::fs::read_dir(path).map_err(io_err)?.next().is_some() {
                 return Err(invalid());
             }
         }
         let store = Arc::new(
-            e2ee::FileCheckpointStore::create(&options.checkpoint, self.secret.binding())
-                .map_err(encrypted)?,
+            e2ee::FileCheckpointStore::create(&options.checkpoint, binding).map_err(encrypted)?,
         );
-        let binding = SessionBinding::new(
-            self.secret.binding().domain().to_owned(),
-            self.secret.binding().account().to_owned(),
-            self.secret.binding().repository(),
+        let fresh = SessionBinding::new(
+            binding.domain().to_owned(),
+            binding.account().to_owned(),
+            binding.repository(),
         )
         .map_err(encrypted)?;
-        let secret = SecretSession::with_checkpoint_store(binding, store).map_err(encrypted)?;
+        let secret = SecretSession::with_checkpoint_store(fresh, store).map_err(encrypted)?;
+        let name = &self.intent.remote_name;
         let credentials = RemoteCredentials::explicit();
         credentials
-            .set_http_bearer_token(&self.intent.remote_name, options.bearer_token)
+            .set_http_bearer_token(name, options.bearer_token)
             .map_err(|_| encrypted(EncryptionError::InvalidSessionBinding))?;
         credentials
-            .set_encrypted_session(
-                &self.intent.remote_name,
-                &self.intent.config,
-                secret.clone(),
-                options.transfer,
-            )
-            .map_err(|error| crate::repo_error(error.into()))?;
-        let RemoteConfig::EncryptedHttp { url, .. } = &self.intent.config else {
-            return Err(invalid());
-        };
-        let client = e2ee::EncryptedHttpClient::new(
-            url,
-            self.intent.remote_name.clone(),
-            credentials.clone(),
-            secret.clone(),
-        )
-        .map_err(http_error)?;
+            .set_encrypted_session(name, &self.intent.config, secret.clone(), options.transfer)
+            .map_err(repo_err)?;
+        let client = self
+            .intent
+            .http_client(credentials.clone(), secret.clone())?;
         run_http(client.unlock(password))?;
-        let verification_operation = secret.begin_operation().map_err(encrypted)?;
-        let remote = Arc::new(
-            self.intent
-                .config
-                .clone()
-                .build_with_credentials(&self.intent.remote_name, &credentials)
-                .map_err(|error| crate::repo_error(error.into()))?,
-        );
-        graft::repo::Repository::verify_migration_target_references(&self.target_plan, &remote)
-            .map_err(crate::repo_error)?;
-        let repository =
-            graft::repo::Repository::init(&options.worktree).map_err(crate::repo_error)?;
-        let payload_bytes = repository
+        let verify_op = secret.begin_operation().map_err(encrypted)?;
+        let remote = self.intent.build_remote(&credentials)?;
+        self.verify_target_refs(&remote)?;
+        let repo = Repository::init(&options.worktree).map_err(repo_err)?;
+        let payload_bytes = repo
             .hydrate_migration_verification_objects(
                 &self.source_plan,
                 &remote,
                 self.intent.max_payload_bytes,
             )
-            .map_err(crate::repo_error)?;
+            .map_err(repo_err)?;
         let dependencies = verify_storage(
             &self.source_plan,
             remote.clone(),
             self.intent.budget().verification,
             payload_bytes,
         )?;
-        graft::repo::Repository::verify_migration_target_references(&self.target_plan, &remote)
-            .map_err(crate::repo_error)?;
+        self.verify_target_refs(&remote)?;
         run_http(client.verify())?;
-        self.source
-            .validate_migration_source_plan(&self.source_plan)?;
-        verification_operation.check_active().map_err(encrypted)?;
-        operation.check_active().map_err(encrypted)?;
+        self.validate_source()?;
+        verify_op.check_active().map_err(encrypted)?;
+        op.check_active().map_err(encrypted)?;
         Ok(IndependentMigrationVerification {
             intent: digest(self.lease.snapshot().map_err(encrypted)?.intent()),
             references: self.target_plan.references().len(),
@@ -700,9 +678,7 @@ impl EncryptedMigrationCoordinator {
         })
     }
 
-    /// Check the process-local proof's exact intent and current refs. A trusted
-    /// host must hold its write fence across verification, this check and its
-    /// own durable cutover; this method does not coordinate application writers.
+    /// Check the process-local proof's exact intent and current refs while the fence is held.
     pub fn validate_independent_verification(
         &self,
         proof: &IndependentMigrationVerification,
@@ -710,21 +686,13 @@ impl EncryptedMigrationCoordinator {
         if proof.intent != digest(self.lease.snapshot().map_err(encrypted)?.intent()) {
             return Err(invalid());
         }
-        self.source
-            .validate_migration_source_plan(&self.source_plan)?;
+        self.validate_source()?;
         run_http(self.client.verify())?;
-        graft::repo::Repository::verify_migration_target_references(
-            &self.target_plan,
-            &self.remote,
-        )
-        .map_err(crate::repo_error)?;
-        self.source
-            .validate_migration_source_plan(&self.source_plan)
+        self.verify_target_refs(&self.remote)?;
+        self.validate_source()
     }
 
-    /// Perform fresh independent recovery while the trusted host fence is held,
-    /// switch host configuration durably and record confirmation. A crash after
-    /// the host switch is recovered by replaying the same idempotent intent.
+    /// Perform fresh independent recovery while fenced, switch host config and confirm.
     pub fn verify_and_cutover(
         &mut self,
         fence: &mut impl MigrationWriteFence,
@@ -732,11 +700,9 @@ impl EncryptedMigrationCoordinator {
         options: MigrationVerificationOptions,
     ) -> Result<IndependentMigrationVerification> {
         fence.check_held().map_err(encrypted)?;
-        let repository = self.source.with_service(|service| {
-            service
-                .repository()
-                .map_err(crate::repository_command_error)
-        })?;
+        let repository = self
+            .source
+            .with_service(|s| s.repository().map_err(crate::repository_command_error))?;
         if !fence.covers_repository(&repository) {
             return Err(encrypted(EncryptionError::InvalidSessionBinding));
         }
@@ -767,10 +733,10 @@ fn verify_storage(
     remote: Arc<Remote>,
     budget: MigrationVerificationBudget,
     payload_bytes: u64,
-) -> Result<graft::repo::MigrationDependencyVerification> {
+) -> Result<MigrationDependencyVerification> {
     use graft::core::lsn::LSNRangeExt;
-    let runtime = graft::setup::setup_graft_temporary(RemoteConfig::Memory, None)
-        .map_err(|error| crate::repository_command_error(error.into()))?;
+    let rt = graft::setup::setup_graft_temporary(RemoteConfig::Memory, None)
+        .map_err(|e| crate::repository_command_error(e.into()))?;
     let mut expected = std::collections::BTreeMap::new();
     for snapshot in source.snapshots().values() {
         let mut target = graft::snapshot::Snapshot::empty();
@@ -781,17 +747,16 @@ fn verify_storage(
             for lsn in (range.start..=range.end).iter() {
                 let commit = commits
                     .next()
-                    .filter(|commit| commit.lsn == lsn)
+                    .filter(|c| c.lsn == lsn)
                     .ok_or_else(invalid)?;
                 let key = (range.log.clone(), lsn);
-                if let Some(previous) = expected.get(&key) {
-                    if previous != &commit.commit_hash {
+                if let Some(prev) = expected.get(&key) {
+                    if prev != &commit.commit_hash {
                         return Err(invalid());
                     }
+                } else if expected.len() >= budget.max_storage_commits {
+                    return Err(encrypted(EncryptionError::TooLarge));
                 } else {
-                    if expected.len() >= budget.max_storage_commits {
-                        return Err(encrypted(EncryptionError::TooLarge));
-                    }
                     expected.insert(key, commit.commit_hash.clone());
                 }
             }
@@ -799,17 +764,14 @@ fn verify_storage(
                 return Err(invalid());
             }
         }
-        runtime
-            .snapshot_hydrate_from(target, remote.clone())
-            .map_err(|error| crate::repository_command_error(error.into()))?;
-        if let Some(head) = snapshot.ranges.first() {
-            if runtime
-                .get_commit(&head.log, head.end)
-                .map_err(|error| crate::repository_command_error(error.into()))?
-                .ok_or_else(invalid)?
-                .page_count()
-                != snapshot.page_count
-            {
+        rt.snapshot_hydrate_from(target, remote.clone())
+            .map_err(|e| crate::repository_command_error(e.into()))?;
+        if let Some(h) = snapshot.ranges.first() {
+            let head = rt
+                .get_commit(&h.log, h.end)
+                .map_err(|e| crate::repository_command_error(e.into()))?
+                .ok_or_else(invalid)?;
+            if head.page_count() != snapshot.page_count {
                 return Err(invalid());
             }
         } else if !snapshot.page_count.is_empty() {
@@ -818,28 +780,25 @@ fn verify_storage(
     }
     let mut pages = 0u64;
     for ((log, lsn), hash) in &expected {
-        let commit = runtime
+        let commit = rt
             .get_commit(log, *lsn)
-            .map_err(|error| crate::repository_command_error(error.into()))?
+            .map_err(|e| crate::repository_command_error(e.into()))?
             .ok_or_else(invalid)?;
+        let count = commit
+            .segment_idx()
+            .map_or(0, |i| u64::from(i.page_count().to_u32()));
         pages = pages
-            .checked_add(
-                commit
-                    .segment_idx()
-                    .map_or(0, |index| u64::from(index.page_count().to_u32())),
-            )
-            .filter(|pages| *pages <= budget.max_storage_pages)
+            .checked_add(count)
+            .filter(|p| *p <= budget.max_storage_pages)
             .ok_or_else(|| encrypted(EncryptionError::TooLarge))?;
-        if runtime
+        let actual = rt
             .recompute_commit_hash(log, *lsn)
-            .map_err(|error| crate::repository_command_error(error.into()))?
-            .as_ref()
-            != Some(hash)
-        {
+            .map_err(|e| crate::repository_command_error(e.into()))?;
+        if actual.as_ref() != Some(hash) {
             return Err(invalid());
         }
     }
-    Ok(graft::repo::MigrationDependencyVerification {
+    Ok(MigrationDependencyVerification {
         payloads: source.external_payloads().len(),
         payload_bytes,
         snapshots: source.snapshots().len(),
@@ -848,61 +807,23 @@ fn verify_storage(
     })
 }
 
-fn http_error(error: e2ee::EncryptedHttpError) -> SdkError {
-    SdkError::new(
-        crate::encrypted_http_error_code(&error),
-        "migration encrypted transport failed",
-    )
-}
-
-fn validate_transport(
-    source: &RepositorySession,
-    intent: &RetainedIntent,
-    remote: &Remote,
-    config: &e2ee::EncryptedConfig,
-) -> Result<()> {
-    remote
-        .authenticate_encrypted_recovery_config(config)
-        .map_err(|error| crate::repo_error(error.into()))?;
-    let staging = remote.encrypted_staging_directory().ok_or_else(invalid)?;
-    source
-        .validate_encrypted_host_directories(&[staging.to_owned()])
-        .map_err(encrypted)?;
-    let staging = std::fs::canonicalize(staging)
-        .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))?;
-    for path in [
-        &intent.journals.source,
-        &intent.journals.target,
-        &intent.journals.enrollment,
-        &intent.journals.initialization,
-        &intent.journals.progress,
-    ] {
-        let path = std::fs::canonicalize(path)
-            .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))?;
-        if path.starts_with(&staging) || staging.starts_with(&path) {
-            return Err(encrypted(EncryptionError::InvalidSessionBinding));
-        }
-    }
-    Ok(())
-}
-
 fn run_http<T>(
     future: impl std::future::Future<Output = std::result::Result<T, e2ee::EncryptedHttpError>>,
 ) -> Result<T> {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    let runtime = match RUNTIME.get() {
-        Some(runtime) => runtime,
+    let rt = match RUNTIME.get() {
+        Some(rt) => rt,
         None => {
-            let candidate = tokio::runtime::Builder::new_multi_thread()
+            let built = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("graft-migration-io")
                 .enable_all()
                 .build()
-                .map_err(|error| encrypted(EncryptionError::CheckpointUnavailable(error.kind())))?;
-            RUNTIME.get_or_init(|| candidate)
+                .map_err(io_err)?;
+            RUNTIME.get_or_init(|| built)
         }
     };
-    runtime.block_on(future).map_err(http_error)
+    rt.block_on(future).map_err(http_error)
 }
 
 fn validate_intent(intent: &RetainedIntent, secret: &SecretSession) -> Result<()> {
@@ -910,19 +831,20 @@ fn validate_intent(intent: &RetainedIntent, secret: &SecretSession) -> Result<()
     let RemoteConfig::EncryptedHttp { uuid, .. } = &intent.config else {
         return Err(invalid());
     };
-    let repository = secret.binding().repository();
-    let hex: String = repository
+    let h: String = secret
+        .binding()
+        .repository()
         .as_bytes()
         .iter()
-        .map(|byte| format!("{byte:02x}"))
+        .map(|b| format!("{b:02x}"))
         .collect();
     let expected = format!(
         "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
     );
     if intent.version != 1
         || *uuid != expected

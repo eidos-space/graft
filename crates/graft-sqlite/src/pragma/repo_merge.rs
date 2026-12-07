@@ -157,7 +157,7 @@ pub(super) fn run_repo_merge(
     } else {
         None
     };
-    let mut plan_to_prepare = plan.clone();
+    let mut plan_to_prepare = plan;
     let mut skipped_unchanged = false;
     if matches!(plan_to_prepare.outcome, MergeOutcome::FastForward { .. }) {
         let mut filtered = BTreeMap::new();

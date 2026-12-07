@@ -269,8 +269,7 @@ impl NodeEncryptedRemoteSession {
         if !path.is_absolute() {
             return Err(secret_error(EncryptionError::InvalidSessionBinding));
         }
-        graft_sdk::e2ee::native_fs::create_private_directory(path)
-            .map_err(|error| secret_error(EncryptionError::CheckpointUnavailable(error.kind())))
+        graft_sdk::e2ee::native_fs::create_private_directory(path).map_err(checkpoint_io_error)
     }
 
     #[napi(constructor)]
@@ -313,10 +312,8 @@ impl NodeEncryptedRemoteSession {
             max_ciphertext_spool: 1024 * 1024 * 1024,
         };
         validate_private_directory(&budget.private_directory)?;
-        let canonical = |path: &std::path::Path| {
-            std::fs::canonicalize(path)
-                .map_err(|error| secret_error(EncryptionError::CheckpointUnavailable(error.kind())))
-        };
+        let canonical =
+            |path: &std::path::Path| std::fs::canonicalize(path).map_err(checkpoint_io_error);
         let staging = canonical(&budget.private_directory)?;
         if canonical(std::path::Path::new(&options.recovery_directory))?.starts_with(&staging)
             || canonical(std::path::Path::new(&options.checkpoint_directory))?.starts_with(&staging)
@@ -416,13 +413,8 @@ impl NodeEncryptedRemoteSession {
     /// Consumes/wipes the supplied JS Buffer synchronously, including rejection.
     /// No JS Buffer or password string is retained across the async boundary.
     #[napi]
-    pub fn unlock(&self, env: Env, mut password: Buffer) -> Result<AsyncBlock<()>> {
-        if password.is_empty() || password.len() > 1024 {
-            password.fill(0);
-            return Err(secret_error(EncryptionError::InvalidPassword));
-        }
-        let input = Zeroizing::new(password.to_vec());
-        password.fill(0);
+    pub fn unlock(&self, env: Env, password: Buffer) -> Result<AsyncBlock<()>> {
+        let input = take_password(password, false)?;
         let future = self
             .client
             .prepare_password_unlock(input)
@@ -453,31 +445,12 @@ impl NodeEncryptedRemoteSession {
     pub fn change_password(
         &self,
         env: Env,
-        mut current_password: Buffer,
-        mut new_password: Buffer,
+        current_password: Buffer,
+        new_password: Buffer,
     ) -> Result<AsyncBlock<String>> {
-        if current_password.is_empty()
-            || current_password.len() > 1024
-            || new_password.is_empty()
-            || new_password.len() > 1024
-        {
-            current_password.fill(0);
-            new_password.fill(0);
-            return Err(secret_error(EncryptionError::InvalidPassword));
-        }
-        let current = Zeroizing::new(current_password.to_vec());
-        let next = Zeroizing::new(new_password.to_vec());
-        current_password.fill(0);
-        new_password.fill(0);
-        if current.is_empty()
-            || current.len() > 1024
-            || next.is_empty()
-            || next.len() > 1024
-            || std::str::from_utf8(&current).is_err()
-            || std::str::from_utf8(&next).is_err()
-        {
-            return Err(secret_error(EncryptionError::InvalidPassword));
-        }
+        let current = take_password(current_password, true);
+        let next = take_password(new_password, true);
+        let (current, next) = (current?, next?);
         let admission = self.secret.begin_operation().map_err(secret_error)?;
         let journal = self.config_journal.clone();
         let client = self.client.clone();
@@ -785,14 +758,10 @@ fn multipart_provider(
             graft_sdk::e2ee::native_fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&path)
-                .map_err(|error| {
-                    secret_error(EncryptionError::CheckpointUnavailable(error.kind()))
-                })?;
+                .map_err(checkpoint_io_error)?;
             graft_sdk::e2ee::native_fs::open(recovery)
                 .and_then(|directory| graft_sdk::e2ee::native_fs::sync_directory(&directory))
-                .map_err(|error| {
-                    secret_error(EncryptionError::CheckpointUnavailable(error.kind()))
-                })?;
+                .map_err(checkpoint_io_error)?;
             graft_sdk::e2ee::FileMultipartJournalProvider::create(path, binding)
         } else {
             graft_sdk::e2ee::FileMultipartJournalProvider::open(path, binding)
@@ -820,9 +789,8 @@ fn retained_upload(
     AsyncBlockBuilder::new(async move {
         admission.check_active().map_err(secret_error)?;
         let verification =
-            graft_sdk::e2ee::native_fs::private_tempdir("retained-upload-", &staging).map_err(
-                |error| secret_error(EncryptionError::CheckpointUnavailable(error.kind())),
-            )?;
+            graft_sdk::e2ee::native_fs::private_tempdir("retained-upload-", &staging)
+                .map_err(checkpoint_io_error)?;
         let outcome = if restart {
             client
                 .restart_retained_object_multipart(&key, provider, verification.path())
@@ -849,19 +817,29 @@ fn retained_upload(
     .build(&env)
 }
 
+fn take_password(mut password: Buffer, require_utf8: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let valid_len = !password.is_empty() && password.len() <= 1024;
+    let input = valid_len.then(|| Zeroizing::new(password.to_vec()));
+    password.fill(0);
+    let input = input.ok_or_else(|| secret_error(EncryptionError::InvalidPassword))?;
+    if require_utf8 && std::str::from_utf8(&input).is_err() {
+        return Err(secret_error(EncryptionError::InvalidPassword));
+    }
+    Ok(input)
+}
+
+fn checkpoint_io_error(error: std::io::Error) -> Error {
+    secret_error(EncryptionError::CheckpointUnavailable(error.kind()))
+}
+
 fn initial_config(
     authority: &NodeEncryptedRemoteSession,
     env: Env,
-    mut password: Buffer,
+    password: Buffer,
     create: bool,
     source: Option<InitialSource>,
 ) -> Result<AsyncBlock<String>> {
-    if password.is_empty() || password.len() > 1024 {
-        password.fill(0);
-        return Err(secret_error(EncryptionError::InvalidPassword));
-    }
-    let input = Zeroizing::new(password.to_vec());
-    password.fill(0);
+    let input = take_password(password, false)?;
     #[cfg(any(unix, windows))]
     {
         let secret = authority.secret.clone();

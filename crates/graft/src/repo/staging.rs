@@ -201,6 +201,76 @@ impl Repository {
         Ok(self.index_entry_for_artifact_state(key, index::IndexStage::Normal, artifact))
     }
 
+    /// Prepares ordinary artifact index entries for normalized repository-relative keys in batch,
+    /// reading file config once and hashing/writing blobs in parallel for larger sets.
+    pub fn prepare_artifact_keys_batch(&self, keys: &[String]) -> Result<Vec<index::IndexEntry>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let config = self.config()?.files;
+        let prepare_one = |key: &String| -> Result<index::IndexEntry> {
+            cancellation_checkpoint()?;
+            let physical_path = self.worktree.join(key);
+            let artifact =
+                self.write_artifact_state_from_path_with_file_config(key, &physical_path, &config)?;
+            Ok(self.index_entry_for_artifact_state(
+                key.clone(),
+                index::IndexStage::Normal,
+                artifact,
+            ))
+        };
+
+        if keys.len() < 16 {
+            return keys.iter().map(prepare_one).collect();
+        }
+
+        if keys.len() >= 128 {
+            let objects_root = self.object_store().root().to_path_buf();
+            if !objects_root.join("ff").is_dir() {
+                for byte in 0u8..=255u8 {
+                    let _ = fs::create_dir_all(objects_root.join(format!("{byte:02x}")));
+                }
+            }
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(keys.len());
+        if workers <= 1 {
+            return keys.iter().map(prepare_one).collect();
+        }
+
+        let chunk_size = keys.len().div_ceil(workers);
+        let cancel_ctx = CancellationContext::current();
+        let chunk_results: Vec<Result<Vec<index::IndexEntry>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in keys.chunks(chunk_size) {
+                let cancel_ctx = cancel_ctx.clone();
+                handles.push(scope.spawn(move || {
+                    cancel_ctx.run(|| {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for key in chunk {
+                            out.push(prepare_one(key)?);
+                        }
+                        Ok(out)
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("artifact batch worker panicked"))
+                .collect()
+        });
+
+        let mut entries = Vec::with_capacity(keys.len());
+        for chunk in chunk_results {
+            entries.extend(chunk?);
+        }
+        Ok(entries)
+    }
+
     pub fn stage_artifact_path(&self, path: impl AsRef<Path>) -> Result<index::IndexEntry> {
         let entry = self.prepare_artifact_path(path)?;
         self.stage_index_entries(std::slice::from_ref(&entry))?;
@@ -423,21 +493,50 @@ impl Repository {
             return Err(RepoErr::NoStagedChanges);
         }
 
-        let mut files = self.head_files()?;
-        let mut artifacts = self.head_artifacts()?;
+        let parent_tree = self.head_tree_state_arc()?;
+        let (mut files, mut artifacts) = match &parent_tree {
+            Some(cached) => (cached.0.clone(), cached.1.clone()),
+            None => (BTreeMap::new(), BTreeMap::new()),
+        };
+        let mut from_files_delta = BTreeMap::new();
+        let mut to_files_delta = BTreeMap::new();
+        let mut from_art_delta = BTreeMap::new();
+        let mut to_art_delta = BTreeMap::new();
         for entry in index.stage0_entries() {
+            if let Some(parent) = &parent_tree {
+                if let Some(pf) = parent.0.get(&entry.path) {
+                    from_files_delta.insert(entry.path.clone(), pf.clone());
+                }
+                if let Some(pa) = parent.1.get(&entry.path) {
+                    from_art_delta.insert(entry.path.clone(), pa.clone());
+                }
+            }
             if let Some(file) = &entry.file {
                 files.insert(entry.path.clone(), file.clone());
                 artifacts.remove(&entry.path);
+                to_files_delta.insert(entry.path.clone(), file.clone());
             } else if let Some(artifact) = &entry.artifact {
                 artifacts.insert(entry.path.clone(), artifact.clone());
                 files.remove(&entry.path);
+                to_art_delta.insert(entry.path.clone(), artifact.clone());
             } else {
                 files.remove(&entry.path);
                 artifacts.remove(&entry.path);
             }
         }
-        let commit = self.commit_with_files_and_artifacts(message, files, artifacts, tables)?;
+        let precomputed_changes = Some(commit_path_changes(
+            &from_files_delta,
+            &to_files_delta,
+            &from_art_delta,
+            &to_art_delta,
+        ));
+        let commit = self.commit_with_files_and_artifacts_inner(
+            message,
+            files,
+            artifacts,
+            tables,
+            precomputed_changes,
+        )?;
         self.clear_index()?;
         Ok(commit)
     }
@@ -470,6 +569,17 @@ impl Repository {
         artifacts: BTreeMap<String, CommitArtifactState>,
         tables: Vec<CommitTableSummary>,
     ) -> Result<CommitObject> {
+        self.commit_with_files_and_artifacts_inner(message, files, artifacts, tables, None)
+    }
+
+    fn commit_with_files_and_artifacts_inner(
+        &self,
+        message: impl Into<String>,
+        files: BTreeMap<String, CommitFileState>,
+        artifacts: BTreeMap<String, CommitArtifactState>,
+        tables: Vec<CommitTableSummary>,
+        precomputed_changes: Option<Vec<CommitPathChange>>,
+    ) -> Result<CommitObject> {
         let head = self.head()?;
         let parents = self.commit_parents()?;
         let parent = parents.first().cloned();
@@ -477,11 +587,14 @@ impl Repository {
         let message = message.into();
         let tables = normalize_commit_table_summary(tables);
         let changed_tables = tables.len();
-        let changes =
-            self.commit_changes(parents.first().map(String::as_str), &files, &artifacts)?;
+        let changes = match precomputed_changes {
+            Some(changes) => changes,
+            None => self.commit_changes(parents.first().map(String::as_str), &files, &artifacts)?,
+        };
         let path_changes = Some(commit_path_change_counts(&changes));
         let object_store = self.object_store();
         let tree = self.write_tree_object(&object_store, &files, &artifacts)?;
+        self.cache_commit_tree_state(&tree, &files, &artifacts);
         let commit_object = self.canonical_commit_object(
             tree.clone(),
             &parents,
@@ -533,13 +646,13 @@ impl Repository {
                 artifacts,
             ));
         };
-        let Some((parent_files, parent_artifacts)) = self.commit_tree_state(parent)? else {
+        let Some(parent_state) = self.commit_tree_state_arc(parent)? else {
             return Ok(Vec::new());
         };
         Ok(commit_path_changes(
-            &parent_files,
+            &parent_state.0,
             files,
-            &parent_artifacts,
+            &parent_state.1,
             artifacts,
         ))
     }

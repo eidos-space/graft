@@ -211,26 +211,48 @@ pub(super) fn prepare_repo_merge_plan(
 }
 
 impl<'a> RepoSnapshotResolver<'a> {
-    pub(super) fn strict(
+    fn new(
         runtime: &'a Runtime,
         remote: Option<Arc<Remote>>,
         purpose: RepoSnapshotPurpose,
+        remote_mode: RepoSnapshotRemoteMode,
+        hash_policy: SnapshotHashPolicy,
+        normalize: bool,
     ) -> Self {
-        let remote_mode = if remote.is_some() {
-            RepoSnapshotRemoteMode::Remote
-        } else {
-            RepoSnapshotRemoteMode::LocalOnly
-        };
         Self {
             runtime,
             remote,
             policy: RepoSnapshotResolvePolicy {
                 purpose,
                 remote_mode,
-                hash_policy: SnapshotHashPolicy::Strict,
-                normalize: false,
+                hash_policy,
+                normalize,
             },
         }
+    }
+
+    fn default_remote_mode(remote: &Option<Arc<Remote>>) -> RepoSnapshotRemoteMode {
+        if remote.is_some() {
+            RepoSnapshotRemoteMode::Remote
+        } else {
+            RepoSnapshotRemoteMode::LocalOnly
+        }
+    }
+
+    pub(super) fn strict(
+        runtime: &'a Runtime,
+        remote: Option<Arc<Remote>>,
+        purpose: RepoSnapshotPurpose,
+    ) -> Self {
+        let mode = Self::default_remote_mode(&remote);
+        Self::new(
+            runtime,
+            remote,
+            purpose,
+            mode,
+            SnapshotHashPolicy::Strict,
+            false,
+        )
     }
 
     pub(super) fn normalizing(
@@ -239,21 +261,15 @@ impl<'a> RepoSnapshotResolver<'a> {
         purpose: RepoSnapshotPurpose,
         hash_policy: SnapshotHashPolicy,
     ) -> Self {
-        let remote_mode = if remote.is_some() {
-            RepoSnapshotRemoteMode::Remote
-        } else {
-            RepoSnapshotRemoteMode::LocalOnly
-        };
-        Self {
+        let mode = Self::default_remote_mode(&remote);
+        Self::new(
             runtime,
             remote,
-            policy: RepoSnapshotResolvePolicy {
-                purpose,
-                remote_mode,
-                hash_policy,
-                normalize: hash_policy != SnapshotHashPolicy::Strict,
-            },
-        }
+            purpose,
+            mode,
+            hash_policy,
+            hash_policy != SnapshotHashPolicy::Strict,
+        )
     }
 
     pub(super) fn local_then_remote(
@@ -262,16 +278,14 @@ impl<'a> RepoSnapshotResolver<'a> {
         purpose: RepoSnapshotPurpose,
         hash_policy: SnapshotHashPolicy,
     ) -> Self {
-        Self {
+        Self::new(
             runtime,
             remote,
-            policy: RepoSnapshotResolvePolicy {
-                purpose,
-                remote_mode: RepoSnapshotRemoteMode::LocalThenRemote,
-                hash_policy,
-                normalize: false,
-            },
-        }
+            purpose,
+            RepoSnapshotRemoteMode::LocalThenRemote,
+            hash_policy,
+            false,
+        )
     }
 
     pub(super) fn normalizing_local_then_remote(
@@ -280,16 +294,14 @@ impl<'a> RepoSnapshotResolver<'a> {
         purpose: RepoSnapshotPurpose,
         hash_policy: SnapshotHashPolicy,
     ) -> Self {
-        Self {
+        Self::new(
             runtime,
             remote,
-            policy: RepoSnapshotResolvePolicy {
-                purpose,
-                remote_mode: RepoSnapshotRemoteMode::LocalThenRemote,
-                hash_policy,
-                normalize: hash_policy != SnapshotHashPolicy::Strict,
-            },
-        }
+            purpose,
+            RepoSnapshotRemoteMode::LocalThenRemote,
+            hash_policy,
+            hash_policy != SnapshotHashPolicy::Strict,
+        )
     }
 
     pub(super) fn resolve_file_state(
@@ -462,17 +474,18 @@ pub(super) fn verify_repo_snapshot_commit_hashes(
     for range in &snapshot.ranges {
         let mut expected_commits = range.commits.iter();
         for lsn in (range.start..=range.end).iter() {
-            let Some(expected) = expected_commits.next() else {
-                return Err(ErrCtx::InvalidCommand(
-                    format!(
-                        "snapshot references missing storage commit hash for {:?}/{}",
-                        range.log, lsn
-                    )
-                    .into(),
-                ));
-            };
-            if expected.lsn != lsn {
-                if expected.lsn > lsn {
+            let expected = match expected_commits.next() {
+                Some(e) if e.lsn == lsn => e,
+                Some(e) if e.lsn < lsn => {
+                    return Err(ErrCtx::InvalidCommand(
+                        format!(
+                            "snapshot storage commit hash out of order for {:?}: expected LSN {}, got {}",
+                            range.log, lsn, e.lsn
+                        )
+                        .into(),
+                    ));
+                }
+                _ => {
                     return Err(ErrCtx::InvalidCommand(
                         format!(
                             "snapshot references missing storage commit hash for {:?}/{}",
@@ -481,14 +494,7 @@ pub(super) fn verify_repo_snapshot_commit_hashes(
                         .into(),
                     ));
                 }
-                return Err(ErrCtx::InvalidCommand(
-                    format!(
-                        "snapshot storage commit hash out of order for {:?}: expected LSN {}, got {}",
-                        range.log, lsn, expected.lsn
-                    )
-                    .into(),
-                ));
-            }
+            };
             let Some(actual) = repo_storage_commit_hash(runtime, &range.log, lsn)? else {
                 return Err(ErrCtx::InvalidCommand(
                     format!(
@@ -499,20 +505,16 @@ pub(super) fn verify_repo_snapshot_commit_hashes(
                 ));
             };
             if actual != expected.commit_hash {
-                match hash_policy {
-                    SnapshotHashPolicy::Strict => {
-                        return Err(ErrCtx::InvalidCommand(
-                            format!(
-                                "snapshot storage commit hash mismatch for {:?}/{}: expected {}, got {}",
-                                range.log, lsn, expected.commit_hash, actual
-                            )
-                            .into(),
-                        ));
-                    }
-                    SnapshotHashPolicy::AllowHydratedMismatch => {
-                        mismatches += 1;
-                    }
+                if hash_policy == SnapshotHashPolicy::Strict {
+                    return Err(ErrCtx::InvalidCommand(
+                        format!(
+                            "snapshot storage commit hash mismatch for {:?}/{}: expected {}, got {}",
+                            range.log, lsn, expected.commit_hash, actual
+                        )
+                        .into(),
+                    ));
                 }
+                mismatches += 1;
             }
         }
         if let Some(extra) = expected_commits.next() {

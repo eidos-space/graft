@@ -60,11 +60,31 @@ pub fn setup_graft_temporary(
     setup_runtime(remote, storage, autosync)
 }
 
-fn setup_runtime(
+/// Set up a Graft runtime whose on-disk Fjall storage opens lazily on first access.
+pub fn setup_graft_lazy(config: GraftConfig) -> Result<Runtime, InitErr> {
+    let tokio_handle = spawn_tokio_handle()?;
+    let remote = Arc::new(config.remote.build()?);
+    let autosync = config.autosync.map(|s| Duration::from_secs(s.get()));
+    Ok(Runtime::new_lazy_path(
+        tokio_handle,
+        remote,
+        config.data_dir,
+        autosync,
+    )?)
+}
+
+/// Set up a Graft runtime whose temporary Fjall storage opens lazily on first access.
+pub fn setup_graft_temporary_lazy(
     remote: RemoteConfig,
-    storage: Arc<FjallStorage>,
     autosync: Option<NonZero<u64>>,
 ) -> Result<Runtime, InitErr> {
+    let tokio_handle = spawn_tokio_handle()?;
+    let remote = Arc::new(remote.build()?);
+    let autosync = autosync.map(|s| Duration::from_secs(s.get()));
+    Ok(Runtime::new_lazy_temporary(tokio_handle, remote, autosync)?)
+}
+
+fn spawn_tokio_handle() -> Result<tokio::runtime::Handle, InitErr> {
     // spin up a tokio current thread runtime in a new thread
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -84,6 +104,15 @@ fn setup_runtime(
     #[cfg(target_arch = "wasm32")]
     std::mem::forget(rt);
 
+    Ok(tokio_handle)
+}
+
+fn setup_runtime(
+    remote: RemoteConfig,
+    storage: Arc<FjallStorage>,
+    autosync: Option<NonZero<u64>>,
+) -> Result<Runtime, InitErr> {
+    let tokio_handle = spawn_tokio_handle()?;
     let remote = Arc::new(remote.build()?);
     let autosync = autosync.map(|s| Duration::from_secs(s.get()));
     Ok(Runtime::new(tokio_handle, remote, storage, autosync))

@@ -19,16 +19,32 @@ impl Index {
     }
 
     pub fn stage_all(&mut self, entries: impl IntoIterator<Item = IndexEntry>) {
-        for entry in entries {
-            if entry.stage == IndexStage::Normal {
-                self.entries.retain(|existing| existing.path != entry.path);
-            } else {
-                self.entries.retain(|existing| {
-                    !(existing.path == entry.path && existing.stage == entry.stage)
-                });
-            }
-            self.entries.push(entry);
+        let incoming: Vec<IndexEntry> = entries.into_iter().collect();
+        if incoming.is_empty() {
+            return;
         }
+        let mut incoming_map: std::collections::HashMap<String, Vec<IndexEntry>> =
+            std::collections::HashMap::with_capacity(incoming.len());
+        for entry in incoming {
+            let bucket = incoming_map.entry(entry.path.clone()).or_default();
+            if entry.stage == IndexStage::Normal {
+                bucket.clear();
+            } else {
+                bucket.retain(|existing| existing.stage != entry.stage);
+            }
+            bucket.push(entry);
+        }
+        if !self.entries.is_empty() {
+            self.entries
+                .retain(|existing| match incoming_map.get(&existing.path) {
+                    None => true,
+                    Some(bucket) => !bucket
+                        .iter()
+                        .any(|inc| inc.stage == IndexStage::Normal || inc.stage == existing.stage),
+                });
+        }
+        self.entries
+            .extend(incoming_map.into_values().flat_map(Vec::into_iter));
         self.entries.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)

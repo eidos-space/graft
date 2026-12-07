@@ -23,6 +23,60 @@ static COMMIT_TREE_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedCommit
 static TREE_OBJECT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedTreeObject>>> =
     OnceLock::new();
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorktreeKindFingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn worktree_kind_fingerprint(metadata: &fs::Metadata) -> WorktreeKindFingerprint {
+    WorktreeKindFingerprint {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: metadata.len(),
+        mtime_sec: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime_sec: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+static WORKTREE_SQLITE_KIND_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (WorktreeKindFingerprint, bool)>>,
+> = OnceLock::new();
+
+#[cfg(unix)]
+fn cached_is_sqlite_database_file(path: &Path, metadata: &fs::Metadata) -> Result<bool> {
+    const MAX_ENTRIES: usize = 200_000;
+    let fp = worktree_kind_fingerprint(metadata);
+    let cache = WORKTREE_SQLITE_KIND_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&(cached_fp, is_sqlite)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && cached_fp == fp
+    {
+        return Ok(is_sqlite);
+    }
+    let is_sqlite = is_sqlite_database_file(path)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(path.to_path_buf(), (fp, is_sqlite));
+    Ok(is_sqlite)
+}
+
+#[cfg(not(unix))]
+fn cached_is_sqlite_database_file(path: &Path, _metadata: &fs::Metadata) -> Result<bool> {
+    is_sqlite_database_file(path)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ScannedWorktreePath {
     is_sqlite: bool,
@@ -36,13 +90,8 @@ impl Repository {
     }
 
     pub fn mark_dirty_key(&self, key: impl Into<String>) -> Result<()> {
-        let key = normalize_repo_path_key(&key.into())?;
-        let mut state = self.read_worktree_state()?;
-        let mut dirty = state.dirty.into_iter().collect::<BTreeSet<_>>();
-        dirty.insert(key.clone());
-        state.dirty = dirty.into_iter().collect();
-        state.deleted.retain(|path| path != &key);
-        self.write_worktree_state(&state)
+        let key = key.into();
+        self.update_worktree_state_keys(&[], &[key.as_str()], &[])
     }
 
     pub fn mark_deleted_path(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -51,13 +100,8 @@ impl Repository {
     }
 
     pub fn mark_deleted_key(&self, key: impl Into<String>) -> Result<()> {
-        let key = normalize_repo_path_key(&key.into())?;
-        let mut state = self.read_worktree_state()?;
-        state.dirty.retain(|path| path != &key);
-        let mut deleted = state.deleted.into_iter().collect::<BTreeSet<_>>();
-        deleted.insert(key);
-        state.deleted = deleted.into_iter().collect();
-        self.write_worktree_state(&state)
+        let key = key.into();
+        self.update_worktree_state_keys(&[], &[], &[key.as_str()])
     }
 
     pub fn clear_dirty_path(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -69,17 +113,49 @@ impl Repository {
         self.clear_dirty_keys(std::iter::once(key))
     }
 
-    pub(super) fn clear_dirty_keys<'a>(
+    pub fn clear_dirty_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let clear: Vec<&str> = keys.into_iter().collect();
+        self.update_worktree_state_keys(&clear, &[], &[])
+    }
+
+    pub fn update_worktree_state_keys(
         &self,
-        keys: impl IntoIterator<Item = &'a str>,
+        clear: &[&str],
+        mark_dirty: &[&str],
+        mark_deleted: &[&str],
     ) -> Result<()> {
-        let keys = keys
-            .into_iter()
-            .map(normalize_repo_path_key)
+        if clear.is_empty() && mark_dirty.is_empty() && mark_deleted.is_empty() {
+            return Ok(());
+        }
+        let clear = clear
+            .iter()
+            .map(|k| normalize_repo_path_key(k))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mark_dirty = mark_dirty
+            .iter()
+            .map(|k| normalize_repo_path_key(k))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mark_deleted = mark_deleted
+            .iter()
+            .map(|k| normalize_repo_path_key(k))
             .collect::<Result<BTreeSet<_>>>()?;
         let mut state = self.read_worktree_state()?;
-        state.dirty.retain(|path| !keys.contains(path));
-        state.deleted.retain(|path| !keys.contains(path));
+        let mut dirty: BTreeSet<String> = state.dirty.into_iter().collect();
+        let mut deleted: BTreeSet<String> = state.deleted.into_iter().collect();
+        for key in &clear {
+            dirty.remove(key);
+            deleted.remove(key);
+        }
+        for key in &mark_dirty {
+            deleted.remove(key);
+            dirty.insert(key.clone());
+        }
+        for key in &mark_deleted {
+            dirty.remove(key);
+            deleted.insert(key.clone());
+        }
+        state.dirty = dirty.into_iter().collect();
+        state.deleted = deleted.into_iter().collect();
         self.write_worktree_state(&state)
     }
 
@@ -295,9 +371,6 @@ impl Repository {
     pub fn materialize_artifact_key(&self, key: &str, state: &CommitArtifactState) -> Result<()> {
         let path = self.worktree.join(key);
         let bytes = self.artifact_bytes(state)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         write_file_atomic(&path, &bytes)?;
         Ok(())
     }
@@ -312,6 +385,54 @@ impl Repository {
         previous_artifacts: &BTreeMap<String, CommitArtifactState>,
         replacement_files: &BTreeMap<String, CommitFileState>,
     ) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if artifacts.len() >= 16 {
+            let mut parents = BTreeSet::new();
+            for path in artifacts.keys() {
+                if let Some(parent) = Path::new(path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    parents.insert(parent);
+                }
+            }
+            for parent in parents {
+                fs::create_dir_all(self.worktree.join(parent))?;
+            }
+            let items: Vec<(&String, &CommitArtifactState)> = artifacts.iter().collect();
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(items.len());
+            let chunk_size = items.len().div_ceil(workers);
+            let cancel_ctx = CancellationContext::current();
+            std::thread::scope(|scope| -> Result<()> {
+                let handles: Vec<_> = items
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let cancel_ctx = cancel_ctx.clone();
+                        scope.spawn(move || -> Result<()> {
+                            cancel_ctx.run(|| {
+                                for &(path, state) in chunk {
+                                    cancellation_checkpoint()?;
+                                    self.materialize_artifact_key(path, state)?;
+                                }
+                                Ok(())
+                            })
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    handle.join().expect("materialize worker panicked")?;
+                }
+                Ok(())
+            })?;
+        } else {
+            for (path, state) in artifacts {
+                self.materialize_artifact_key(path, state)?;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for (path, state) in artifacts {
             self.materialize_artifact_key(path, state)?;
         }
@@ -776,6 +897,22 @@ impl Repository {
         let commit = self
             .read_commit_object(&id)?
             .ok_or_else(|| RepoErr::CommitNotFound(target.to_string()))?;
+        let cache_key = (self.graft_dir.clone(), commit.tree.to_string());
+        if let Some(cached) = COMMIT_TREE_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            if let Some(file) = cached.0.get(key) {
+                return Ok(Some(RepoTrackedPathState::File(file.clone())));
+            }
+            if let Some(artifact) = cached.1.get(key) {
+                return Ok(Some(RepoTrackedPathState::Artifact(artifact.clone())));
+            }
+            return Ok(None);
+        }
         let tree = self.tree_object_from_object(&commit.tree)?;
         let Some(entry) = tree
             .entries
@@ -879,12 +1016,32 @@ impl Repository {
         }
     }
 
-    pub(super) fn commit_tree_state(&self, id: &str) -> Result<Option<RepoStateMaps>> {
+    pub(super) fn commit_tree_state_arc(&self, id: &str) -> Result<Option<Arc<RepoStateMaps>>> {
         let id = object::ObjectId::from_str(id)?;
         let Some(commit) = self.read_commit_object(&id)? else {
             return Ok(None);
         };
-        self.tree_state_from_object(&commit.tree).map(Some)
+        self.tree_state_from_object_arc(&commit.tree).map(Some)
+    }
+
+    /// Returns the cached `HEAD` tree file/artifact maps as a shared `Arc` without cloning.
+    #[allow(clippy::type_complexity)]
+    pub fn head_tree_state_arc(
+        &self,
+    ) -> Result<
+        Option<
+            Arc<(
+                BTreeMap<String, CommitFileState>,
+                BTreeMap<String, CommitArtifactState>,
+            )>,
+        >,
+    > {
+        let Some(target) = self.head_target()? else {
+            return Ok(None);
+        };
+        self.commit_tree_state_arc(&target)?
+            .ok_or(RepoErr::CommitNotFound(target))
+            .map(Some)
     }
 
     pub(super) fn commit_from_object(
@@ -917,6 +1074,24 @@ impl Repository {
         })
     }
 
+    pub(super) fn cache_commit_tree_state(
+        &self,
+        id: &object::ObjectId,
+        files: &BTreeMap<String, CommitFileState>,
+        artifacts: &BTreeMap<String, CommitArtifactState>,
+    ) {
+        let cache_key = (self.graft_dir.clone(), id.to_string());
+        let state = Arc::new((files.clone(), artifacts.clone()));
+        let cache = COMMIT_TREE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= COMMIT_TREE_CACHE_MAX_ENTRIES && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, state);
+    }
+
     pub(super) fn tree_state_from_object(
         &self,
         id: &object::ObjectId,
@@ -924,6 +1099,14 @@ impl Repository {
         BTreeMap<String, CommitFileState>,
         BTreeMap<String, CommitArtifactState>,
     )> {
+        let cached = self.tree_state_from_object_arc(id)?;
+        Ok((cached.0.clone(), cached.1.clone()))
+    }
+
+    pub(super) fn tree_state_from_object_arc(
+        &self,
+        id: &object::ObjectId,
+    ) -> Result<Arc<RepoStateMaps>> {
         let cache_key = (self.graft_dir.clone(), id.to_string());
         let cached = COMMIT_TREE_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -932,12 +1115,76 @@ impl Repository {
             .get(&cache_key)
             .cloned();
         if let Some(cached) = cached {
-            return Ok((cached.0.clone(), cached.1.clone()));
+            return Ok(cached);
         }
 
         let tree = self.tree_object_from_object(id)?;
         let mut files = BTreeMap::new();
         let mut artifacts = BTreeMap::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if tree.entries.len() >= 32 {
+            cancellation_checkpoint()?;
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(tree.entries.len());
+            let chunk_size = tree.entries.len().div_ceil(workers);
+            let cancel_ctx = CancellationContext::current();
+            let chunks: Vec<Result<Vec<(String, RepoTrackedPathState)>>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = tree
+                        .entries
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            let cancel_ctx = cancel_ctx.clone();
+                            scope.spawn(move || {
+                                cancel_ctx.run(|| {
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for entry in chunk {
+                                        cancellation_checkpoint()?;
+                                        out.push((
+                                            entry.path.clone(),
+                                            self.tree_entry_state(entry)?,
+                                        ));
+                                    }
+                                    Ok(out)
+                                })
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("tree hydrate worker panicked"))
+                        .collect()
+                });
+            cancellation_checkpoint()?;
+            for chunk in chunks {
+                for (path, state) in chunk? {
+                    match state {
+                        RepoTrackedPathState::File(s) => {
+                            files.insert(path, s);
+                        }
+                        RepoTrackedPathState::Artifact(s) => {
+                            artifacts.insert(path, s);
+                        }
+                    }
+                }
+            }
+        } else {
+            for entry in &tree.entries {
+                cancellation_checkpoint()?;
+                match self.tree_entry_state(entry)? {
+                    RepoTrackedPathState::File(state) => {
+                        files.insert(entry.path.clone(), state);
+                    }
+                    RepoTrackedPathState::Artifact(state) => {
+                        artifacts.insert(entry.path.clone(), state);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for entry in &tree.entries {
             cancellation_checkpoint()?;
             match self.tree_entry_state(entry)? {
@@ -958,7 +1205,7 @@ impl Repository {
             cache.clear();
         }
         cache.insert(cache_key, state.clone());
-        Ok((state.0.clone(), state.1.clone()))
+        Ok(state)
     }
 
     pub fn read_index(&self) -> Result<index::Index> {
@@ -1034,21 +1281,20 @@ impl Repository {
         Ok(artifacts)
     }
 
-    pub(super) fn staged_changes_for_index(
+    pub(super) fn staged_changes_for_maps(
         &self,
-        index: &index::Index,
-    ) -> Result<Vec<RepoStagedChange>> {
-        let head_files = self.head_files()?;
-        let head_artifacts = self.head_artifacts()?;
-        let files = self.files_for_worktree_status(index)?;
-        let artifacts = self.artifacts_for_worktree_status(index)?;
-        Ok(diff_repo_maps(
+        head_files: &BTreeMap<String, CommitFileState>,
+        head_artifacts: &BTreeMap<String, CommitArtifactState>,
+        files: &BTreeMap<String, CommitFileState>,
+        artifacts: &BTreeMap<String, CommitArtifactState>,
+    ) -> Vec<RepoStagedChange> {
+        diff_repo_maps(
             "HEAD",
             "index",
-            &head_files,
-            &files,
-            &head_artifacts,
-            &artifacts,
+            head_files,
+            files,
+            head_artifacts,
+            artifacts,
             None,
         )
         .paths
@@ -1060,7 +1306,7 @@ impl Repository {
             kind: diff.kind,
             storage: diff.storage,
         })
-        .collect())
+        .collect()
     }
 
     pub(super) fn conflicted_changes_for_index(
@@ -1111,12 +1357,11 @@ impl Repository {
             .collect()
     }
 
-    pub(super) fn unstaged_changes_for_index(
+    pub(super) fn unstaged_changes_for_maps(
         &self,
-        index: &index::Index,
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
     ) -> Result<Vec<RepoWorktreeChange>> {
-        let tracked = self.files_for_worktree_status(index)?;
-        let tracked_artifacts = self.artifacts_for_worktree_status(index)?;
         let track_roots = self.track_roots()?;
         let state = self.read_worktree_state()?;
         let mut changes = BTreeMap::<
@@ -1167,50 +1412,57 @@ impl Repository {
                 );
             }
         }
-        for (path, expected) in &tracked_artifacts {
+        cancellation_checkpoint()?;
+        let candidates: Vec<(&String, &CommitArtifactState)> = tracked_artifacts
+            .iter()
+            .filter(|(path, _)| !changes.contains_key(path.as_str()))
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        if candidates.len() >= 64 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(candidates.len());
+            let chunk_size = candidates.len().div_ceil(workers);
+            let worktree = &self.worktree;
+            let cancel_ctx = CancellationContext::current();
+            let partial = std::thread::scope(|scope| -> Result<Vec<_>> {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let cancel_ctx = cancel_ctx.clone();
+                        scope.spawn(move || {
+                            cancel_ctx.run(|| check_tracked_artifacts_chunk(worktree, chunk))
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                for handle in handles {
+                    out.extend(handle.join().expect("artifact status worker panicked")?);
+                }
+                Ok(out)
+            })?;
             cancellation_checkpoint()?;
-            if changes.contains_key(path) {
-                continue;
+            for (path, change, kind, storage) in partial {
+                changes.insert(path, (change, kind, storage));
             }
-            let physical_path = self.worktree.join(path);
-            if fs::symlink_metadata(&physical_path)
-                .is_ok_and(|metadata| !metadata.file_type().is_file())
+        } else {
+            for (path, change, kind, storage) in
+                check_tracked_artifacts_chunk(&self.worktree, &candidates)?
             {
-                changes.insert(
-                    path.clone(),
-                    (
-                        RepoWorktreeChangeKind::Deleted,
-                        artifact_tracked_path_kind(expected),
-                        artifact_tracked_path_storage(expected),
-                    ),
-                );
-                continue;
-            }
-            match artifact_file_matches(&physical_path, expected)? {
-                Some(true) => {}
-                Some(false) => {
-                    changes.insert(
-                        path.clone(),
-                        (
-                            RepoWorktreeChangeKind::Modified,
-                            artifact_tracked_path_kind(expected),
-                            artifact_tracked_path_storage(expected),
-                        ),
-                    );
-                }
-                None => {
-                    changes.insert(
-                        path.clone(),
-                        (
-                            RepoWorktreeChangeKind::Deleted,
-                            artifact_tracked_path_kind(expected),
-                            artifact_tracked_path_storage(expected),
-                        ),
-                    );
-                }
+                changes.insert(path, (change, kind, storage));
             }
         }
-        for path in self.configured_untracked_paths_for_index(index)? {
+        #[cfg(target_arch = "wasm32")]
+        for (path, change, kind, storage) in
+            check_tracked_artifacts_chunk(&self.worktree, &candidates)?
+        {
+            changes.insert(path, (change, kind, storage));
+        }
+        for path in
+            self.configured_untracked_paths_for_maps(tracked, tracked_artifacts, &track_roots)?
+        {
             cancellation_checkpoint()?;
             changes.entry(path.path).or_insert((
                 RepoWorktreeChangeKind::Untracked,
@@ -1229,18 +1481,19 @@ impl Repository {
             .collect())
     }
 
-    pub(super) fn configured_untracked_paths_for_index(
+    pub(super) fn configured_untracked_paths_for_maps(
         &self,
-        index: &index::Index,
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+        roots: &[String],
     ) -> Result<Vec<RepoTrackedPath>> {
-        let paths = self.untracked_paths_for_index(index)?;
-        let roots = self.track_roots()?;
+        let paths = self.untracked_paths_for_maps(tracked, tracked_artifacts)?;
         if roots.is_empty() {
             return Ok(paths);
         }
         Ok(paths
             .into_iter()
-            .filter(|path| config_path_patterns_match(&roots, &path.path))
+            .filter(|path| config_path_patterns_match(roots, &path.path))
             .collect())
     }
 
@@ -1250,14 +1503,19 @@ impl Repository {
     ) -> Result<Vec<RepoTrackedPath>> {
         let tracked = self.files_for_worktree_status(index)?;
         let tracked_artifacts = self.artifacts_for_worktree_status(index)?;
+        self.untracked_paths_for_maps(&tracked, &tracked_artifacts)
+    }
+
+    pub(super) fn untracked_paths_for_maps(
+        &self,
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+    ) -> Result<Vec<RepoTrackedPath>> {
         let file_config = self.file_config()?;
         let mut paths = Vec::new();
 
-        for (path, scanned) in self.scan_worktree_files()? {
+        for (path, scanned) in self.scan_untracked_worktree_files(tracked, tracked_artifacts)? {
             cancellation_checkpoint()?;
-            if tracked.contains_key(&path) || tracked_artifacts.contains_key(&path) {
-                continue;
-            }
             let (kind, storage) = if scanned.is_sqlite {
                 (
                     RepoTrackedPathKind::SqliteDatabase,
@@ -1303,19 +1561,164 @@ impl Repository {
         Ok((kind, storage))
     }
 
-    fn scan_worktree_files(&self) -> Result<BTreeMap<String, ScannedWorktreePath>> {
+    fn maybe_record_untracked_file(
+        &self,
+        entry: &fs::DirEntry,
+        path: &Path,
+        matchers: &[ignore::gitignore::Gitignore],
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+        out: &mut BTreeMap<String, ScannedWorktreePath>,
+    ) -> Result<()> {
+        let key = self.worktree_key_for_path(path)?;
+        if tracked.contains_key(&key)
+            || tracked_artifacts.contains_key(&key)
+            || IgnoreRules::matches(matchers, path, false)
+        {
+            return Ok(());
+        }
+        let metadata = entry.metadata()?;
+        let is_sqlite = cached_is_sqlite_database_file(path, &metadata)?;
+        if !is_sqlite && is_sqlite_sidecar_file(path) {
+            return Ok(());
+        }
+        out.insert(key, ScannedWorktreePath { is_sqlite, size: metadata.len() });
+        Ok(())
+    }
+
+    fn scan_untracked_worktree_files(
+        &self,
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
+    ) -> Result<BTreeMap<String, ScannedWorktreePath>> {
         let mut paths = BTreeMap::new();
         let ignore = self.ignore_rules()?;
-        let mut matchers = vec![ignore.root()];
-        self.collect_worktree_files(&self.worktree, &ignore, &mut matchers, &mut paths)?;
+        let root_matcher = ignore.root();
+        if !self.worktree.is_dir() {
+            return Ok(paths);
+        }
+
+        let mut root_subdirs = Vec::new();
+        let root_matchers = vec![root_matcher.clone()];
+        for entry in fs::read_dir(&self.worktree)? {
+            cancellation_checkpoint()?;
+            let entry = entry?;
+            let path = entry.path();
+            if self.is_internal_worktree_path(&path) {
+                continue;
+            }
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if !IgnoreRules::matches(&root_matchers, &path, true) {
+                    root_subdirs.push(path);
+                }
+            } else if file_type.is_file() {
+                self.maybe_record_untracked_file(
+                    &entry,
+                    &path,
+                    &root_matchers,
+                    tracked,
+                    tracked_artifacts,
+                    &mut paths,
+                )?;
+            }
+        }
+
+        let mut work_dirs: Vec<(PathBuf, Vec<ignore::gitignore::Gitignore>)> = Vec::new();
+        for dir in root_subdirs {
+            let mut matchers = vec![root_matcher.clone(), ignore.rules_for_directory(&dir)?];
+            for entry in fs::read_dir(&dir)? {
+                cancellation_checkpoint()?;
+                let entry = entry?;
+                let path = entry.path();
+                if self.is_internal_worktree_path(&path) {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    if !IgnoreRules::matches(&matchers, &path, true) {
+                        work_dirs.push((path, matchers.clone()));
+                    }
+                } else if file_type.is_file() {
+                    self.maybe_record_untracked_file(
+                        &entry,
+                        &path,
+                        &matchers,
+                        tracked,
+                        tracked_artifacts,
+                        &mut paths,
+                    )?;
+                }
+            }
+            let _ = &mut matchers;
+        }
+
+        if work_dirs.len() < 4 {
+            for (dir, mut matchers) in work_dirs {
+                matchers.push(ignore.rules_for_directory(&dir)?);
+                self.collect_untracked_worktree_files(
+                    &dir,
+                    &ignore,
+                    &mut matchers,
+                    tracked,
+                    tracked_artifacts,
+                    &mut paths,
+                )?;
+            }
+            return Ok(paths);
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(work_dirs.len());
+        let chunk_size = work_dirs.len().div_ceil(workers);
+        let cancel_ctx = CancellationContext::current();
+        let partial_results: Vec<Result<BTreeMap<String, ScannedWorktreePath>>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in work_dirs.chunks(chunk_size) {
+                    let ignore_ref = &ignore;
+                    let cancel_ctx = cancel_ctx.clone();
+                    handles.push(scope.spawn(move || {
+                        cancel_ctx.run(|| {
+                            let mut local = BTreeMap::new();
+                            for (dir, base_matchers) in chunk {
+                                let mut matchers = base_matchers.clone();
+                                matchers.push(ignore_ref.rules_for_directory(dir)?);
+                                self.collect_untracked_worktree_files(
+                                    dir,
+                                    ignore_ref,
+                                    &mut matchers,
+                                    tracked,
+                                    tracked_artifacts,
+                                    &mut local,
+                                )?;
+                            }
+                            Ok(local)
+                        })
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worktree scan worker panicked"))
+                    .collect()
+            });
+
+        for partial in partial_results {
+            paths.extend(partial?);
+        }
         Ok(paths)
     }
 
-    fn collect_worktree_files(
+    fn collect_untracked_worktree_files(
         &self,
         dir: &Path,
         ignore: &IgnoreRules,
         matchers: &mut Vec<ignore::gitignore::Gitignore>,
+        tracked: &BTreeMap<String, CommitFileState>,
+        tracked_artifacts: &BTreeMap<String, CommitArtifactState>,
         out: &mut BTreeMap<String, ScannedWorktreePath>,
     ) -> Result<()> {
         if !dir.is_dir() {
@@ -1335,22 +1738,25 @@ impl Repository {
                     continue;
                 }
                 matchers.push(ignore.rules_for_directory(&path)?);
-                let result = self.collect_worktree_files(&path, ignore, matchers, out);
+                let result = self.collect_untracked_worktree_files(
+                    &path,
+                    ignore,
+                    matchers,
+                    tracked,
+                    tracked_artifacts,
+                    out,
+                );
                 matchers.pop();
                 result?;
             } else if file_type.is_file() {
-                let key = self.worktree_key_for_path(&path)?;
-                if IgnoreRules::matches(matchers, &path, false) {
-                    continue;
-                }
-                let is_sqlite = is_sqlite_database_file(&path)?;
-                if !is_sqlite && is_sqlite_sidecar_file(&path) {
-                    continue;
-                }
-                out.insert(
-                    key,
-                    ScannedWorktreePath { is_sqlite, size: entry.metadata()?.len() },
-                );
+                self.maybe_record_untracked_file(
+                    &entry,
+                    &path,
+                    matchers,
+                    tracked,
+                    tracked_artifacts,
+                    out,
+                )?;
             }
         }
         Ok(())

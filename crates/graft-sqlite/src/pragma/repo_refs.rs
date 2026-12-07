@@ -74,55 +74,6 @@ pub(super) fn current_or_named_branch(
     }
 }
 
-pub(super) fn json_branch_mutation_outcome(
-    file: &mut RepositorySessionContext,
-    operation: &'static str,
-    branch: BranchInfo,
-    old_branch: Option<String>,
-) -> Result<JsonBranchMutationOutcome, ErrCtx> {
-    let repo = repo_for_file(file)?;
-    let (current_head, current_branch) = repo_head_and_branch(&repo)?;
-    Ok(JsonBranchMutationOutcome {
-        operation,
-        current_head,
-        current_branch,
-        branch,
-        old_branch,
-    })
-}
-
-pub(super) fn json_tag_mutation_outcome(
-    file: &mut RepositorySessionContext,
-    operation: &'static str,
-    tag: TagInfo,
-) -> Result<JsonTagMutationOutcome, ErrCtx> {
-    let repo = repo_for_file(file)?;
-    let (current_head, current_branch) = repo_head_and_branch(&repo)?;
-    Ok(JsonTagMutationOutcome {
-        operation,
-        current_head,
-        current_branch,
-        tag,
-    })
-}
-
-pub(super) fn json_remote_mutation_outcome(
-    file: &mut RepositorySessionContext,
-    operation: &'static str,
-    remote: RemoteInfo,
-    old_name: Option<String>,
-) -> Result<JsonRemoteMutationOutcome, ErrCtx> {
-    let repo = repo_for_file(file)?;
-    let (current_head, current_branch) = repo_head_and_branch(&repo)?;
-    Ok(JsonRemoteMutationOutcome {
-        operation,
-        current_head,
-        current_branch,
-        remote: json_remote_info(remote),
-        old_name,
-    })
-}
-
 pub(super) fn run_repo_tag_create(
     file: &mut RepositorySessionContext,
     name: String,
