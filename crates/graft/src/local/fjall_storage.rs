@@ -171,7 +171,9 @@ impl FjallStorage {
         builder: fjall::DatabaseBuilder<Database>,
         hydration_cache_dir: PathBuf,
     ) -> Result<Self, FjallStorageErr> {
-        let db = builder.open()?;
+        // The default age cutoff rounds down to zero for fewer than four
+        // stale files. Small page stores would never relocate their live pages.
+        let db = builder.compact_all_stale_blobs().open()?;
         let ks = Keyspaces::open(&db)?;
         Ok(Self {
             db,
@@ -545,6 +547,11 @@ impl FjallStorage {
         self.ks.checkpoints.major_compact()?;
         self.ks.page_versions.major_compact()?;
         self.ks.pages.major_compact()?;
+        // Fjall picks relocation candidates from the previous version's
+        // fragmentation map. One bounded follow-up consumes newly stale blobs.
+        if self.ks.pages.fragmented_blob_bytes() > 0 {
+            self.ks.pages.major_compact()?;
+        }
         Ok(outcome)
     }
 }
@@ -1347,5 +1354,74 @@ impl<'a> ReadWriteGuard<'a> {
         self.ks()
             .volumes
             .insert(volume.vid.clone(), volume.with_sync(Some(new_sync)))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{
+        remote::RemoteConfig, rt::runtime::Runtime, volume_reader::VolumeRead,
+        volume_writer::VolumeWrite,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn gc_reclaims_partial_blobs_in_legacy_page_store() {
+        let dir = tempfile::tempdir().unwrap();
+        // Existing stores persisted Fjall's original age cutoff.
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            db.keyspace("pages", || {
+                KeyspaceCreateOptions::default()
+                    .with_kv_separation(Some(KvSeparationOptions::default()))
+            })
+            .unwrap();
+        }
+
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        let pages = storage
+            .db
+            .keyspace("pages", KeyspaceCreateOptions::default)
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let runtime = Runtime::new(rt.handle().clone(), remote, storage.clone(), None);
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        for i in 1..=8 {
+            writer
+                .write_page(PageIdx::must_new(u32::from(i)), Page::test_filled(i))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        pages.rotate_memtable_and_wait().unwrap();
+
+        // Simulate duplicate flushes while leaving live pages in both files.
+        let entries = pages
+            .iter()
+            .map(|item| item.into_inner().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 8);
+        for (key, value) in entries.into_iter().take(4) {
+            pages.insert(key, value).unwrap();
+        }
+        pages.rotate_memtable_and_wait().unwrap();
+        let roots = BTreeSet::from([volume.vid.clone()]);
+        storage.gc(&roots, &[], true).unwrap();
+        assert_eq!(pages.blob_file_count(), 2);
+        let outcome = storage.gc(&roots, &[], false).unwrap();
+        assert_eq!(outcome.pruned_pages, 0);
+        assert_eq!(pages.fragmented_blob_bytes(), 0);
+        let reader = runtime.volume_reader(volume.vid).unwrap();
+        for i in 1..=8 {
+            assert_eq!(
+                reader.read_page(PageIdx::must_new(u32::from(i))).unwrap(),
+                Page::test_filled(i)
+            );
+        }
     }
 }

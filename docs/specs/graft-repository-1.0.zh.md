@@ -275,6 +275,12 @@ Reset 语义：
 tracked artifact/external payload，并可从 remote 修复可获取的 object/payload；当前
 `gc` 追踪 SQLite storage root，不是 loose repository-object collector。
 
+CLI 的 JSON 输出包含 `repository_bytes_before`、`repository_bytes_after`
+和 `reclaimed_bytes`。回收量为前后大小之差，最小为零。即使 `pruned_pages`
+为零，压缩也可能释放空间。统计范围为 `.graft` 下的普通文件，跳过符号链接。
+Unix 按已分配的磁盘块统计，其他平台按文件长度统计。文件系统快照和共享块会影响
+磁盘可用空间的变化。预览时前后大小相同，回收量为零。
+
 Payload prune 保留 active index 以及 local branch、remote-tracking ref、tag reachable
 commit 引用的 payload。SQLite storage GC 还以 index snapshot、`HEAD`、branch、
 merge/original head、remote ref 和 tag 为 root。这些 domain 不能

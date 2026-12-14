@@ -38,7 +38,12 @@ pub type InternalKeyspaceId = u64;
 pub fn apply_to_base_config(
     config: lsm_tree::Config,
     our_config: &CreateOptions,
+    db_config: &crate::Config,
 ) -> lsm_tree::Config {
+    let mut blob_options = our_config.kv_separation_opts.clone();
+    if db_config.compact_all_stale_blobs {
+        blob_options = blob_options.map(|opts| opts.age_cutoff(1.0));
+    }
     config
         // .level_count(our_config.level_count)
         .data_block_size_policy(our_config.data_block_size_policy.clone())
@@ -50,7 +55,7 @@ pub fn apply_to_base_config(
         .index_block_pinning_policy(our_config.index_block_pinning_policy.clone())
         .data_block_hash_ratio_policy(our_config.data_block_hash_ratio_policy.clone())
         .expect_point_read_hits(our_config.expect_point_read_hits)
-        .with_kv_separation(our_config.kv_separation_opts.clone())
+        .with_kv_separation(blob_options)
         .index_block_partitioning_policy(our_config.index_block_partitioning_policy.clone())
         .filter_block_partitioning_policy(our_config.filter_block_partitioning_policy.clone())
         .filter_policy(our_config.filter_policy.clone())
@@ -342,7 +347,7 @@ impl Keyspace {
         .use_descriptor_table(db.config.descriptor_table.clone())
         .use_cache(db.config.cache.clone());
 
-        let base_config = apply_to_base_config(base_config, &config);
+        let base_config = apply_to_base_config(base_config, &config, &db.config);
         let tree = base_config.open()?;
 
         Ok(Self(Arc::new(KeyspaceInner {

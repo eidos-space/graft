@@ -50,6 +50,10 @@ where
         Ok(self.keyspace.remove(key.into_slice())?)
     }
 
+    pub fn fragmented_blob_bytes(&self) -> u64 {
+        self.keyspace.fragmented_blob_bytes()
+    }
+
     pub fn major_compact(&self) -> Result<()> {
         Ok(self.keyspace.major_compact()?)
     }

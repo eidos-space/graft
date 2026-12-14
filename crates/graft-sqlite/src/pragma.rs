@@ -1001,13 +1001,7 @@ impl GraftCommand {
                 )
             }
             GraftCommand::StorageGc { spec } => {
-                let o = run_repo_storage_gc(&runtime, file, spec.dry_run)?;
-                env_or!(
-                    &repo_for_file(file)?,
-                    Some("gc"),
-                    o,
-                    format_storage_gc_outcome(&o)?
-                )
+                run_repo_storage_gc(file, spec.dry_run)?.finish(json)?
             }
             GraftCommand::LsFiles { spec } => {
                 let repo = repo_for_file(file)?;
@@ -1261,19 +1255,90 @@ fn eval_json_repo_log(repo: &Repository, spec: JsonLogSpec) -> Result<Option<Str
     )?))
 }
 
-fn run_repo_storage_gc(
-    runtime: &Runtime,
+#[derive(Serialize)]
+struct RepositoryGcReport {
+    #[serde(flatten)]
+    storage: graft::local::fjall_storage::StorageGcOutcome,
+    repository_bytes_before: u64,
+    repository_bytes_after: u64,
+    reclaimed_bytes: u64,
+}
+
+// Measure regular files only. A symlink inside .graft must never lead the scan
+// into the worktree or a cycle. Compaction may retire files during the walk.
+fn repository_disk_usage(root: &Path) -> std::io::Result<u64> {
+    let mut pending = vec![root.to_owned()];
+    let mut total = 0u64;
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                #[cfg(unix)]
+                let bytes = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.blocks().saturating_mul(512)
+                };
+                #[cfg(not(unix))]
+                let bytes = meta.len();
+                total = total.saturating_add(bytes);
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) struct PendingGcReport {
+    repo: Repository,
+    storage: graft::local::fjall_storage::StorageGcOutcome,
+    repository_bytes_before: u64,
+}
+
+pub(crate) fn run_repo_storage_gc(
     file: &mut RepositorySessionContext,
     dry_run: bool,
-) -> Result<graft::local::fjall_storage::StorageGcOutcome, ErrCtx> {
+) -> Result<PendingGcReport, ErrCtx> {
     require_idle(file, "run gc")?;
     let repo = repo_for_file(file)?;
     let states = repo.referenced_storage_states()?;
     let root_volumes: BTreeSet<_> = states.iter().map(|s| s.volume.clone()).collect();
     let root_snapshots: Vec<_> = states.iter().map(|s| s.snapshot.to_snapshot()).collect();
-    runtime
-        .storage_gc(&root_volumes, &root_snapshots, dry_run)
-        .map_err(ErrCtx::from)
+    let repository_bytes_before = repository_disk_usage(repo.graft_dir())?;
+    let storage = file
+        .runtime()
+        .storage_gc(&root_volumes, &root_snapshots, dry_run)?;
+    Ok(PendingGcReport { repo, storage, repository_bytes_before })
+}
+
+impl PendingGcReport {
+    pub(crate) fn finish(self, json: bool) -> Result<String, ErrCtx> {
+        let Self { repo, storage, repository_bytes_before } = self;
+        let repository_bytes_after = if storage.dry_run {
+            repository_bytes_before
+        } else {
+            repository_disk_usage(repo.graft_dir())?
+        };
+        let report = RepositoryGcReport {
+            storage,
+            repository_bytes_before,
+            repository_bytes_after,
+            reclaimed_bytes: repository_bytes_before.saturating_sub(repository_bytes_after),
+        };
+        if json {
+            json_repo_envelope(&repo, Some("gc"), report)
+        } else {
+            format_storage_gc_outcome(&report)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## Graft 0.16.3 — 2026-12-14
+
+- Reopening a repository skips journal entries already persisted in each Fjall keyspace, preventing duplicate SQLite page blobs.
+- Run `graft gc` once after upgrading to compact existing duplicate page blobs. Use `--dry-run` to preview unreachable records without compacting.
+- Text and JSON output report repository size before and after GC and net space reclaimed, including savings when no logical pages were pruned.
+
 ## Graft 0.16.2 — 2026-12-07
 
 - Status and staging reuse repository metadata and process ordinary files in batches.

@@ -35,6 +35,15 @@ impl<O: Openable> Builder<O> {
         O::open(self.inner)
     }
 
+    /// Let compaction consider all sufficiently fragmented blob files, even
+    /// in small keyspaces. Overrides the age cutoff only for this open,
+    /// including recovered keyspaces, without changing persisted options.
+    #[must_use]
+    pub fn compact_all_stale_blobs(mut self) -> Self {
+        self.inner.compact_all_stale_blobs = true;
+        self
+    }
+
     /// Sets the cache capacity in bytes.
     ///
     /// It is recommended to configure the block cache capacity to be ~20-25% of the available memory - or more **if** the data set _fully_ fits into memory.

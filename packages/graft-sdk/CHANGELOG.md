@@ -3,6 +3,11 @@
 This changelog covers the independently versioned `@eidos.space/graft` package. Core Graft CLI and
 SQLite extension releases are documented in the repository-level `CHANGELOG.md`.
 
+## Graft SDK 0.3.44 — 2026-12-14
+
+- Reopening repository sessions no longer rewrites SQLite page blobs from already flushed Fjall journal entries. Pending writes are still replayed.
+- Compaction can reclaim partially stale page blobs in small stores. To clean up existing duplicates, close the session and run `graft gc` with CLI 0.16.3 or later.
+
 ## Graft SDK 0.3.43 — 2026-12-07
 
 - Incremental status, batch staging and path diffs reuse metadata across files.

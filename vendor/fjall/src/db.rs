@@ -12,7 +12,7 @@ use crate::{
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
     poison_dart::PoisonDart,
-    recovery::{recover_keyspaces, recover_sealed_memtables},
+    recovery::{recover_keyspaces, recover_sealed_memtables, ReplayTargets},
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
     stats::Stats,
@@ -679,13 +679,6 @@ impl Database {
         {
             #[expect(clippy::expect_used)]
             let keyspaces = db.supervisor.keyspaces.read().expect("lock is poisoned");
-            // Recovery has already resolved the live keyspaces. Reuse their IDs
-            // instead of reading the metadata LSM tree for every journal item.
-            let keyspaces_by_id: HashMap<_, _> = keyspaces
-                .values()
-                .map(|keyspace| (keyspace.id, keyspace))
-                .collect();
-
             // NOTE: If this triggers, the last sealed memtable
             // was not correctly rotated
             for keyspace in keyspaces.values() {
@@ -700,13 +693,14 @@ impl Database {
             if !journal_recovery.was_active_created {
                 log::trace!("Recovering active memtables from active journal");
 
+                let mut targets = ReplayTargets::new(&keyspaces);
                 let reader = db.supervisor.journal.get_reader()?;
 
                 for batch in reader {
                     let batch = batch?;
 
                     for item in batch.items {
-                        let Some(keyspace) = keyspaces_by_id.get(&item.keyspace_id) else {
+                        let Some(keyspace) = targets.pending(item.keyspace_id, batch.seqno) else {
                             continue;
                         };
 
@@ -729,11 +723,12 @@ impl Database {
                     }
 
                     for keyspace_id in &batch.cleared_keyspaces {
-                        let Some(keyspace) = keyspaces_by_id.get(keyspace_id) else {
+                        let Some(keyspace) = targets.pending_clear(*keyspace_id, batch.seqno)
+                        else {
                             continue;
                         };
 
-                        keyspace.tree.clear().ok();
+                        keyspace.tree.clear()?;
                     }
                 }
 

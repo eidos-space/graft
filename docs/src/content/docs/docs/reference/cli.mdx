@@ -42,7 +42,7 @@ It requires an explicit `--db` path and an existing `.graft/` repository. Use `g
 | `graft clone [--json] <remote> [branch]` | Clone a remote repository into the current worktree. |
 | `graft status [--json] [--kind kind]` | Show branch, HEAD, staged, unstaged, and conflict state. |
 | `graft audit [--json] [--repair [remote]]` | Verify repository objects and external payloads; `--repair` hydrates missing artifact payloads from a remote. |
-| `graft gc [--json] [--dry-run\|--force]` | Preview or delete unreachable SQLite storage; defaults to dry-run. |
+| `graft gc [--json] [--dry-run\|--force]` | Prune unreachable SQLite storage and compact the store. Use `--dry-run` to preview. |
 | `graft payload fetch [--json] [--remote remote] [rev]` | Hydrate missing external payloads for a revision; defaults to `HEAD` and the current upstream remote, then origin. |
 | `graft payload status [--json] [rev]` | Show present, missing, and invalid local external payloads for a revision; defaults to `HEAD`. |
 | `graft payload prune [--json] [--dry-run\|--force]` | Preview or delete unreferenced local external payloads; defaults to dry-run. |
@@ -142,9 +142,17 @@ or reachable commits. It is a dry-run unless `--force` is passed. JSON output
 uses `operation: "payload_prune"` and reports referenced, candidate, pruned, and
 byte counts plus candidate file hashes and store paths.
 
-`graft gc` scans repository reachability for internal SQLite storage. It is a
-dry-run unless `--force` is passed. This is separate from `payload prune`, which
-only manages the external file-payload cache.
+`graft gc` prunes unreachable SQLite storage and compacts the store by default.
+`--force` has the same effect. Use `--dry-run` to preview unreachable records.
+`payload prune` manages the external file-payload cache separately.
+
+The CLI reports `repository_bytes_before`, `repository_bytes_after` and
+`reclaimed_bytes` in JSON. The last value is the decrease in size, floored at
+zero. It can be positive even when `pruned_pages` is zero. The measurement
+covers regular files under `.graft`, skipping symlinks. Unix uses allocated
+blocks and other platforms use file lengths. Filesystem snapshots and shared
+blocks can affect free space on the volume. A dry run reports the current
+size twice and zero reclaimed bytes.
 
 ## Exporting Physical SQLite Files
 

@@ -148,9 +148,9 @@ jobs:
       - name: Configure macOS libclang
         if: startsWith(matrix.runner, 'macos')
         run: |
-          brew install llvm
-          llvm_prefix="$(brew --prefix llvm)"
-          echo "LIBCLANG_PATH=${llvm_prefix}/lib" >> "$GITHUB_ENV"
+          libclang_dir="$(dirname "$(xcrun --find clang)")/../lib"
+          test -f "$libclang_dir/libclang.dylib"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -280,8 +280,9 @@ jobs:
       - name: Configure macOS libclang
         if: startsWith(matrix.runner, 'macos')
         run: |
-          brew install llvm
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          libclang_dir="$(dirname "$(xcrun --find clang)")/../lib"
+          test -f "$libclang_dir/libclang.dylib"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
       - name: Build the protocol test service
         run: pnpm install --frozen-lockfile && pnpm --filter '@eidos.space/graft-remote' build
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
