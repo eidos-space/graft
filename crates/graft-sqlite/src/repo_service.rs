@@ -633,6 +633,15 @@ pub fn execute_repository_command(
     command: RepositoryCommand,
 ) -> Result<Option<String>, ErrCtx> {
     let mut service = RepositoryCommandService::open(target)?;
+    if let GraftCommand::StorageGc { spec } = &command.command {
+        #[cfg(any(unix, windows))]
+        let _mutation = service.mutation_guard()?;
+        let report = crate::pragma::run_repo_storage_gc(&mut service.file, spec.dry_run)?;
+        // Fjall retains obsolete blob files until the last runtime handle drops.
+        // Keep the repository mutation guard through the final measurement.
+        drop(service);
+        return report.finish(command.json).map(Some);
+    }
     service.execute(command)
 }
 

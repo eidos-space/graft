@@ -38,6 +38,8 @@ pub struct Config {
 
     pub(crate) manual_journal_persist: bool,
 
+    pub(crate) compact_all_stale_blobs: bool,
+
     /// Number of concurrent worker threads
     pub(crate) worker_threads: usize,
 
@@ -78,6 +80,7 @@ impl Config {
             worker_threads,
             // journal_recovery_mode: RecoveryMode::default(),
             manual_journal_persist: false,
+            compact_all_stale_blobs: false,
 
             #[cfg(not(feature = "lz4"))]
             journal_compression_type: CompressionType::None,

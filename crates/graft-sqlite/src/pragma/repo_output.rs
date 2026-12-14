@@ -781,10 +781,9 @@ pub(super) fn format_large_file_prune_outcome(
     Ok(f)
 }
 
-pub(super) fn format_storage_gc_outcome(
-    outcome: &graft::local::fjall_storage::StorageGcOutcome,
-) -> Result<String, ErrCtx> {
+pub(super) fn format_storage_gc_outcome(report: &RepositoryGcReport) -> Result<String, ErrCtx> {
     let mut f = String::new();
+    let outcome = &report.storage;
     if outcome.candidate_volumes == 0
         && outcome.candidate_commits == 0
         && outcome.candidate_segments == 0
@@ -823,6 +822,17 @@ pub(super) fn format_storage_gc_outcome(
         outcome.retained_commits,
         outcome.retained_segments,
         outcome.retained_pages
+    )?;
+    writeln!(
+        &mut f,
+        "Repository size: {} -> {}",
+        ByteUnit::new(report.repository_bytes_before),
+        ByteUnit::new(report.repository_bytes_after)
+    )?;
+    writeln!(
+        &mut f,
+        "Reclaimed: {}",
+        ByteUnit::new(report.reclaimed_bytes)
     )?;
     Ok(f)
 }

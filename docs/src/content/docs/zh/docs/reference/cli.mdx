@@ -38,7 +38,7 @@ cat script.sql | graft sql --db data.sqlite
 | `graft clone [--json] <remote> [branch]` | 把远端仓库 clone 到当前 worktree。 |
 | `graft status [--json] [--kind kind]` | 显示 branch、HEAD、staged、unstaged 和 conflict 状态。 |
 | `graft audit [--json] [--repair [remote]]` | 校验 repository objects 和 external payloads；`--repair` 会从 remote hydrate 缺失的 artifact payload。 |
-| `graft gc [--json] [--dry-run\|--force]` | 预览或删除不可达的 SQLite storage；默认 dry-run。 |
+| `graft gc [--json] [--dry-run\|--force]` | 删除不可达的 SQLite 存储记录并压缩仓库。使用 `--dry-run` 预览。 |
 | `graft payload fetch [--json] [--remote remote] [rev]` | hydrate 某个 revision 缺失的 external payload；默认 `HEAD` 和当前 upstream remote，其次 origin。 |
 | `graft payload status [--json] [rev]` | 显示某个 revision 的本地 external payload 是 present、missing 还是 invalid；默认 `HEAD`。 |
 | `graft payload prune [--json] [--dry-run\|--force]` | 预览或删除未被引用的本地 external payload；默认 dry-run。 |
@@ -123,9 +123,14 @@ commits 引用的候选项。默认只是 dry-run，只有传 `--force` 才会�
 `operation: "payload_prune"`，并返回 referenced、candidate、pruned、byte count，
 以及候选文件的 hash 和 store path。
 
-`graft gc` 会按 repository reachability 扫描内部 SQLite storage。默认只做
-dry-run，只有传 `--force` 才会删除。它不同于只管理 external file-payload
-cache 的 `payload prune`。
+`graft gc` 默认删除不可达的 SQLite 存储记录并压缩仓库，传入 `--force` 效果相同。
+使用 `--dry-run` 可预览不可达记录。外部文件缓存由 `payload prune` 单独管理。
+
+CLI 的 JSON 输出包含 `repository_bytes_before`、`repository_bytes_after`
+和 `reclaimed_bytes`。回收量为前后大小之差，最小为零。即使 `pruned_pages`
+为零，压缩也可能释放空间。统计范围为 `.graft` 下的普通文件，跳过符号链接。
+Unix 按已分配的磁盘块统计，其他平台按文件长度统计。文件系统快照和共享块会影响
+磁盘可用空间的变化。预览时前后大小相同，回收量为零。
 
 ## 导出物理 SQLite 文件
 

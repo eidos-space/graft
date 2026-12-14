@@ -16,6 +16,51 @@ use crate::{
 use lsm_tree::AbstractTree;
 use std::path::PathBuf;
 
+/// A journal can outlive a memtable flush. As in journal eviction, FIFO
+/// flushing makes the highest persisted sequence a per-keyspace watermark.
+/// Cache it before replay: a batch can be on disk in one keyspace but not
+/// another, and a single journal can contain both flushed and pending writes.
+pub(crate) struct ReplayTargets<'a> {
+    by_id: HashMap<InternalKeyspaceId, (&'a Keyspace, Option<lsm_tree::SeqNo>)>,
+}
+
+impl<'a> ReplayTargets<'a> {
+    pub(crate) fn new(keyspaces: &'a crate::db::Keyspaces) -> Self {
+        let by_id = keyspaces
+            .values()
+            .map(|ks| (ks.id, (ks, ks.tree.get_highest_persisted_seqno())))
+            .collect();
+        Self { by_id }
+    }
+
+    pub(crate) fn pending(
+        &self,
+        id: InternalKeyspaceId,
+        seqno: lsm_tree::SeqNo,
+    ) -> Option<&'a Keyspace> {
+        let &(keyspace, persisted) = self.by_id.get(&id)?;
+        persisted
+            .is_none_or(|last| seqno > last)
+            .then_some(keyspace)
+    }
+
+    pub(crate) fn pending_clear(
+        &mut self,
+        id: InternalKeyspaceId,
+        seqno: lsm_tree::SeqNo,
+    ) -> Option<&'a Keyspace> {
+        let (keyspace, persisted) = self.by_id.get_mut(&id)?;
+        if persisted.is_some_and(|last| seqno <= last) {
+            return None;
+        }
+        // A clear discards the tables that supplied this watermark. Older
+        // databases can reuse low sequence numbers after reopening an empty
+        // tree, so all writes following this clear must be replayed.
+        *persisted = None;
+        Some(*keyspace)
+    }
+}
+
 /// Recovers keyspaces
 pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
     let keyspaces_folder = db.config.path.join(KEYSPACES_FOLDER);
@@ -93,7 +138,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
         .use_descriptor_table(db.config.descriptor_table.clone())
         .use_cache(db.config.cache.clone());
 
-        let base_config = apply_to_base_config(base_config, &recovered_config);
+        let base_config = apply_to_base_config(base_config, &recovered_config, &db.config);
 
         let tree = base_config.open()?;
 
@@ -121,6 +166,10 @@ pub fn recover_sealed_memtables(
     db: &Database,
     sealed_journal_paths: &[PathBuf],
 ) -> crate::Result<()> {
+    if sealed_journal_paths.is_empty() {
+        return Ok(());
+    }
+
     #[expect(clippy::expect_used)]
     let mut journal_manager_lock = db
         .supervisor
@@ -130,11 +179,7 @@ pub fn recover_sealed_memtables(
 
     #[expect(clippy::expect_used)]
     let keyspaces_lock = db.supervisor.keyspaces.read().expect("lock is poisoned");
-    // The live ID mapping stays fixed while replaying all sealed journals.
-    let keyspaces_by_id: HashMap<_, _> = keyspaces_lock
-        .values()
-        .map(|keyspace| (keyspace.id, keyspace))
-        .collect();
+    let mut targets = ReplayTargets::new(&keyspaces_lock);
 
     for journal_path in sealed_journal_paths {
         log::debug!("Recovering sealed journal: {}", journal_path.display());
@@ -152,7 +197,7 @@ pub fn recover_sealed_memtables(
             let batch = batch?;
 
             for item in batch.items {
-                let Some(&handle) = keyspaces_by_id.get(&item.keyspace_id) else {
+                let Some(handle) = targets.pending(item.keyspace_id, batch.seqno) else {
                     continue;
                 };
 
@@ -185,21 +230,14 @@ pub fn recover_sealed_memtables(
             }
 
             for keyspace_id in &batch.cleared_keyspaces {
-                let Some(&handle) = keyspaces_by_id.get(keyspace_id) else {
+                let Some(handle) = targets.pending_clear(*keyspace_id, batch.seqno) else {
                     continue;
                 };
 
-                watermarks
-                    .entry(*keyspace_id)
-                    .and_modify(|prev| {
-                        prev.lsn = prev.lsn.max(batch.seqno);
-                    })
-                    .or_insert_with(|| EvictionWatermark {
-                        keyspace: handle.clone(),
-                        lsn: batch.seqno,
-                    });
-
-                handle.tree.clear().ok();
+                // Clear installs an empty tree synchronously. No pre-clear
+                // memtable survives to flush, including its sequence numbers.
+                handle.tree.clear()?;
+                watermarks.remove(keyspace_id);
             }
         }
 
@@ -209,21 +247,7 @@ pub fn recover_sealed_memtables(
         for wm in watermarks.values() {
             let tree = &wm.keyspace.tree;
 
-            let keyspace_lsn = tree.get_highest_persisted_seqno();
-
-            // IMPORTANT: Only apply sealed memtables to keyspaces
-            // that have a lower seqno to avoid double flushing
-            let should_skip_sealed_memtable =
-                keyspace_lsn.is_some_and(|keyspace_lsn| keyspace_lsn >= wm.lsn);
-
-            if should_skip_sealed_memtable {
-                log::trace!(
-                    "Keyspace {:?} has higher seqno ({keyspace_lsn:?}), skipping",
-                    wm.keyspace.name,
-                );
-
-                tree.clear_active_memtable();
-            } else if let Some(sealed_memtable) = tree.rotate_memtable() {
+            if let Some(sealed_memtable) = tree.rotate_memtable() {
                 log::trace!("Sealed active memtable of keyspace {:?}", wm.keyspace.name);
 
                 assert_eq!(

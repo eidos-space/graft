@@ -439,6 +439,14 @@ payload availability/integrity and can repair fetchable object/payload data
 from a selected remote. The current `gc` command traces SQLite storage roots;
 it is not a loose repository-object collector.
 
+The CLI reports `repository_bytes_before`, `repository_bytes_after` and
+`reclaimed_bytes` in JSON. The last value is the decrease in size, floored at
+zero. It can be positive even when `pruned_pages` is zero. The measurement
+covers regular files under `.graft`, skipping symlinks. Unix uses allocated
+blocks and other platforms use file lengths. Filesystem snapshots and shared
+blocks can affect free space on the volume. A dry run reports the current
+size twice and zero reclaimed bytes.
+
 External-payload prune retains payloads referenced by the active index and by
 commits reachable from local branches, remote-tracking refs, and tags. SQLite
 storage GC additionally roots index snapshots, `HEAD`, branches, merge/original

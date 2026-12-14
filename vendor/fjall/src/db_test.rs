@@ -2,6 +2,80 @@ use crate::{Database, KeyspaceCreateOptions, KvSeparationOptions};
 use test_log::test;
 
 #[test]
+fn recovery_keeps_writes_flushed_after_reopening_a_cleared_keyspace() -> crate::Result<()> {
+    for sealed in [false, true] {
+        let folder = tempfile::tempdir()?;
+        {
+            let db = Database::builder(&folder).open()?;
+            let pages = db.keyspace("pages", KeyspaceCreateOptions::default)?;
+            for i in 0_u8..10 {
+                pages.insert([i], "old")?;
+            }
+            pages.clear()?;
+        }
+        {
+            let db = Database::builder(&folder).open()?;
+            let pages = db.keyspace("pages", KeyspaceCreateOptions::default)?;
+            pages.insert("current", "value")?;
+            pages.rotate_memtable_and_wait()?;
+            if sealed {
+                db.supervisor.journal.get_writer().rotate()?;
+            }
+        }
+        let db = Database::builder(&folder).open()?;
+        let pages = db.keyspace("pages", KeyspaceCreateOptions::default)?;
+        assert_eq!(pages.len()?, 1);
+        assert_eq!(pages.get("current")?.as_deref(), Some(b"value".as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_replays_only_unflushed_entries_per_keyspace() -> crate::Result<()> {
+    for sealed in [false, true] {
+        let folder = tempfile::tempdir()?;
+        {
+            let db = Database::builder(&folder).open()?;
+            let pages = db.keyspace("pages", || {
+                KeyspaceCreateOptions::default()
+                    .with_kv_separation(Some(KvSeparationOptions::default()))
+            })?;
+            let index = db.keyspace("index", KeyspaceCreateOptions::default)?;
+            let mut batch = db.batch();
+            batch.insert(&pages, "base", vec![7; 4096]);
+            batch.insert(&pages, "removed", "old");
+            batch.insert(&index, "pending", "present");
+            batch.commit()?;
+            pages.rotate_memtable_and_wait()?;
+            pages.insert("tail", "new")?;
+            pages.remove("removed")?;
+            if sealed {
+                db.supervisor.journal.get_writer().rotate()?;
+            }
+        }
+
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()?;
+        let pages = db.keyspace("pages", KeyspaceCreateOptions::default)?;
+        let index = db.keyspace("index", KeyspaceCreateOptions::default)?;
+        assert_eq!(pages.get("base")?.as_deref(), Some([7; 4096].as_slice()));
+        assert_eq!(pages.get("tail")?.as_deref(), Some(b"new".as_slice()));
+        assert!(!pages.contains_key("removed")?);
+        assert_eq!(
+            index.get("pending")?.as_deref(),
+            Some(b"present".as_slice())
+        );
+        // Only the index entry, tail and tombstone should need flushing.
+        assert!(
+            db.write_buffer_size() < 4096,
+            "replayed flushed pages (sealed={sealed})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn recovery_keeps_live_ids_when_keyspaces_are_recreated() -> crate::Result<()> {
     for sealed in [false, true] {
         let folder = tempfile::tempdir()?;
